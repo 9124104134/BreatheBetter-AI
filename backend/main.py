@@ -1,11 +1,16 @@
 
+import asyncio
+import json
+import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from math import floor, isfinite
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
+from pydantic import BaseModel, Field, ValidationError, validator
 
 
 # --------------------------------------------------
@@ -40,6 +45,121 @@ app.add_middleware(
 
 
 TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+AIR_QUALITY_REQUEST_TIMEOUT_SECONDS = 12
+GEMINI_REQUEST_TIMEOUT_SECONDS = 10
+GEMINI_HTTP_TIMEOUT_MILLISECONDS = GEMINI_REQUEST_TIMEOUT_SECONDS * 1000
+GEMINI_MODEL = "gemini-2.5-flash"
+
+DATA_LIMITATIONS = (
+    "Air-quality values and forecasts are Open-Meteo CAMS model-based "
+    "estimates, not direct CPCB monitoring-station measurements or official "
+    "health alerts. Forecasts are uncertain and may differ from local "
+    "conditions. Follow official local advisories."
+)
+
+
+class StrictModel(BaseModel):
+    class Config:
+        extra = "forbid"
+
+
+class FamilyLifestyleContext(StrictModel):
+    age_groups: list[Literal["child", "adult", "senior"]] = Field(
+        default_factory=list
+    )
+    regular_activities: list[
+        Literal[
+            "walking",
+            "cycling",
+            "outdoor_exercise",
+            "school_commute",
+            "gardening",
+            "public_transit_commute",
+        ]
+    ] = Field(default_factory=list)
+    preferred_outdoor_periods: list[
+        Literal["morning", "afternoon", "evening"]
+    ] = Field(default_factory=list)
+    usual_travel_modes: list[
+        Literal[
+            "walking",
+            "cycling",
+            "public_transit",
+            "car",
+            "two_wheeler",
+        ]
+    ] = Field(default_factory=list)
+
+    @validator(
+        "age_groups",
+        "regular_activities",
+        "preferred_outdoor_periods",
+        "usual_travel_modes",
+    )
+    def limit_context_items(cls, items):
+        if len(items) > 8:
+            raise ValueError("Provide no more than eight values per context field.")
+        return items
+
+
+class FamilyRoutineCoachRequest(StrictModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    family_context: FamilyLifestyleContext = Field(
+        default_factory=FamilyLifestyleContext
+    )
+
+
+class GeneratedRecommendation(StrictModel):
+    category: Literal[
+        "outdoor_activity_timing",
+        "indoor_air_improvement",
+        "family_daily_routine",
+        "sustainable_alternative",
+    ]
+    title: str = Field(min_length=3, max_length=80)
+    action: str = Field(min_length=8, max_length=400)
+    why_relevant: str = Field(min_length=8, max_length=300)
+    environmental_impact_explanation: str = Field(
+        min_length=3, max_length=240
+    )
+
+
+class GeminiRecommendations(StrictModel):
+    recommendations: list[GeneratedRecommendation] = Field(
+        min_items=4, max_items=4
+    )
+
+
+class AirQualityContext(StrictModel):
+    source: str
+    data_type: str
+    current: dict
+    forecast: list[dict]
+
+
+class FamilyRoutineCoachResponse(StrictModel):
+    status: Literal["personalized", "general_guidance"]
+    data_status: Literal["available", "partial", "unavailable"]
+    air_quality_context: AirQualityContext | None
+    recommendations: list[GeneratedRecommendation] = Field(
+        min_items=4, max_items=4
+    )
+    data_limitations: str
+    fallback_reason: str | None = None
+
+
+class GeminiRequestError(Exception):
+    pass
+
+
+RECOMMENDATION_CATEGORIES = {
+    "outdoor_activity_timing",
+    "indoor_air_improvement",
+    "family_daily_routine",
+    "sustainable_alternative",
+}
 
 
 # --------------------------------------------------
@@ -611,3 +731,331 @@ async def get_air_quality_forecast(
             status_code=503,
             detail="Unable to connect to the air-quality forecast provider."
         )
+
+
+# --------------------------------------------------
+# FAMILY ROUTINE COACH
+# --------------------------------------------------
+
+def build_air_quality_context(current_data, forecast_data):
+    current_estimate = current_data.get("aqi_estimate")
+    current_valid = (
+        isinstance(current_estimate, dict)
+        and current_estimate.get("aqi") is not None
+    )
+
+    forecast_items = forecast_data.get("forecast")
+    if not isinstance(forecast_items, list):
+        forecast_items = []
+
+    forecast_context = []
+    for item in forecast_items:
+        if not isinstance(item, dict):
+            continue
+
+        estimate = item.get("aqi_estimate")
+        if not isinstance(estimate, dict):
+            continue
+
+        forecast_context.append({
+            "timestamp": item.get("timestamp"),
+            "aqi_estimate": estimate
+        })
+
+    valid_forecast_count = sum(
+        item["aqi_estimate"].get("aqi") is not None
+        for item in forecast_context
+    )
+    if not current_valid or valid_forecast_count == 0:
+        data_status = "unavailable"
+    elif valid_forecast_count < len(forecast_context) or valid_forecast_count < 24:
+        data_status = "partial"
+    else:
+        data_status = "available"
+
+    context = AirQualityContext(
+        source=current_data.get("source", ""),
+        data_type=current_data.get("data_type", ""),
+        current={
+            "timestamp": current_data.get("timestamp"),
+            "aqi_estimate": current_estimate
+        },
+        forecast=forecast_context
+    )
+    return context, data_status, current_valid and valid_forecast_count > 0
+
+
+def build_general_recommendations():
+    return [
+        GeneratedRecommendation(
+            category="outdoor_activity_timing",
+            title="Check conditions before outdoor activities",
+            action=(
+                "Review the latest local air-quality information and official "
+                "advisories before choosing when to exercise or play outdoors."
+            ),
+            why_relevant=(
+                "This general step helps your family adapt plans when local "
+                "conditions or official guidance change."
+            ),
+            environmental_impact_explanation="Not applicable."
+        ),
+        GeneratedRecommendation(
+            category="indoor_air_improvement",
+            title="Reduce indoor pollution sources",
+            action=(
+                "Use kitchen exhaust ventilation while cooking, avoid indoor "
+                "smoking, and maintain any air filters you already use."
+            ),
+            why_relevant=(
+                "These practical steps address common indoor pollution sources "
+                "without assuming particular equipment is available."
+            ),
+            environmental_impact_explanation="Not applicable."
+        ),
+        GeneratedRecommendation(
+            category="family_daily_routine",
+            title="Build an air-quality check into the day",
+            action=(
+                "Check local conditions before the main outdoor activity and "
+                "adjust the plan if an official advisory recommends it."
+            ),
+            why_relevant=(
+                "A simple check-in makes it easier for household members to "
+                "coordinate routine changes."
+            ),
+            environmental_impact_explanation="Not applicable."
+        ),
+        GeneratedRecommendation(
+            category="sustainable_alternative",
+            title="Consider shared or active travel when suitable",
+            action=(
+                "When local air quality and the route make it suitable, consider "
+                "walking or cycling for a short trip. Otherwise, consider public "
+                "transport or sharing a ride when practical."
+            ),
+            why_relevant=(
+                "These options can fit everyday errands and commuting when "
+                "they work for your household and route."
+            ),
+            environmental_impact_explanation=(
+                "They can reduce per-person vehicle emissions compared with "
+                "a solo car trip; the actual impact depends on the trip and mode."
+            )
+        )
+    ]
+
+
+def build_coach_response(
+    *,
+    status,
+    data_status,
+    air_quality_context=None,
+    fallback_reason=None
+):
+    return FamilyRoutineCoachResponse(
+        status=status,
+        data_status=data_status,
+        air_quality_context=air_quality_context,
+        recommendations=build_general_recommendations(),
+        data_limitations=DATA_LIMITATIONS,
+        fallback_reason=fallback_reason
+    )
+
+
+def prepare_gemini_context(family_context, air_quality_context):
+    family_values = (
+        family_context.model_dump()
+        if hasattr(family_context, "model_dump")
+        else family_context.dict()
+    )
+    return {
+        "air_quality": {
+            "source": air_quality_context.source,
+            "data_type": air_quality_context.data_type,
+            "current": air_quality_context.current,
+            "forecast": air_quality_context.forecast
+        },
+        "family_lifestyle": family_values,
+        "data_limitations": DATA_LIMITATIONS
+    }
+
+
+async def request_gemini_recommendations(context):
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise GeminiRequestError("Gemini is not configured.")
+
+    try:
+        from google import genai
+        from google.genai import errors, types
+    except ImportError as exc:
+        raise GeminiRequestError("Google GenAI SDK is unavailable.") from exc
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=GEMINI_HTTP_TIMEOUT_MILLISECONDS
+        )
+    )
+    try:
+        response = await asyncio.wait_for(
+            client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=(
+                    "Create exactly four concise, practical family air-quality "
+                    "recommendations: one for each required category in the "
+                    "response schema. Use only the supplied data and lifestyle "
+                    "categories. The AQI and forecast are model-based estimates, "
+                    "not monitoring-station measurements. Do not output, "
+                    "restate, calculate, or invent AQI readings, pollutant "
+                    "measurements, numeric environmental impacts, medical "
+                    "claims, or official alerts. Do not claim an alternative "
+                    "is safe without qualification. Do not recommend outdoor "
+                    "active travel when the supplied AQI or forecast category "
+                    "is Poor, Very Poor, or Severe; prefer public or shared "
+                    "transport where practical in that case. Keep environmental impact "
+                    "qualitative and provide it only for sustainable alternatives; "
+                    "use 'Not applicable.' for the other categories. Do not "
+                    "include digits in recommendation text. Return only the "
+                    "structured recommendations.\n\n"
+                    + json.dumps(context, separators=(",", ":"), ensure_ascii=True)
+                ),
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=GeminiRecommendations,
+                    temperature=0.2
+                )
+            ),
+            timeout=GEMINI_REQUEST_TIMEOUT_SECONDS
+        )
+    except (errors.APIError, httpx.HTTPError, asyncio.TimeoutError) as exc:
+        raise GeminiRequestError("Gemini request failed.") from exc
+    finally:
+        await client.aio.aclose()
+
+    return response.text
+
+
+def parse_gemini_recommendations(response_text):
+    if not isinstance(response_text, str) or not response_text.strip():
+        raise ValueError("Gemini returned no structured recommendations.")
+
+    if hasattr(GeminiRecommendations, "model_validate_json"):
+        parsed = GeminiRecommendations.model_validate_json(response_text)
+    else:
+        parsed = GeminiRecommendations.parse_raw(response_text)
+    categories = [item.category for item in parsed.recommendations]
+    if set(categories) != RECOMMENDATION_CATEGORIES or len(categories) != 4:
+        raise ValueError("Gemini did not return one recommendation per category.")
+
+    for recommendation in parsed.recommendations:
+        text_fields = (
+            recommendation.title,
+            recommendation.action,
+            recommendation.why_relevant,
+            recommendation.environmental_impact_explanation
+        )
+        if any(character.isdigit() for text in text_fields for character in text):
+            raise ValueError("Gemini recommendation text must not contain digits.")
+
+        if (
+            recommendation.category == "sustainable_alternative"
+            and recommendation.environmental_impact_explanation == "Not applicable."
+        ):
+            raise ValueError(
+                "Sustainable alternatives require an environmental impact explanation."
+            )
+
+    return parsed.recommendations
+
+
+@app.post("/api/family-routine-coach", response_model=FamilyRoutineCoachResponse)
+async def get_family_routine_recommendations(
+    request: FamilyRoutineCoachRequest
+):
+    try:
+        current_data, forecast_data = await asyncio.wait_for(
+            asyncio.gather(
+                get_air_quality(
+                    latitude=request.latitude,
+                    longitude=request.longitude
+                ),
+                get_air_quality_forecast(
+                    latitude=request.latitude,
+                    longitude=request.longitude
+                ),
+                return_exceptions=True
+            ),
+            timeout=AIR_QUALITY_REQUEST_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        return build_coach_response(
+            status="general_guidance",
+            data_status="unavailable",
+            fallback_reason="air_quality_request_timeout"
+        )
+
+    if isinstance(current_data, Exception) or isinstance(forecast_data, Exception):
+        return build_coach_response(
+            status="general_guidance",
+            data_status="unavailable",
+            fallback_reason="air_quality_data_unavailable"
+        )
+
+    try:
+        air_quality_context, data_status, sufficient_data = (
+            build_air_quality_context(current_data, forecast_data)
+        )
+    except (AttributeError, TypeError, ValidationError):
+        return build_coach_response(
+            status="general_guidance",
+            data_status="unavailable",
+            fallback_reason="air_quality_data_invalid"
+        )
+
+    if not sufficient_data:
+        return build_coach_response(
+            status="general_guidance",
+            data_status=data_status,
+            air_quality_context=air_quality_context,
+            fallback_reason="insufficient_air_quality_data"
+        )
+
+    if not os.getenv("GEMINI_API_KEY"):
+        return build_coach_response(
+            status="general_guidance",
+            data_status=data_status,
+            air_quality_context=air_quality_context,
+            fallback_reason="gemini_api_key_missing"
+        )
+
+    context = prepare_gemini_context(
+        request.family_context,
+        air_quality_context
+    )
+    try:
+        response_text = await request_gemini_recommendations(context)
+        recommendations = parse_gemini_recommendations(response_text)
+    except GeminiRequestError:
+        return build_coach_response(
+            status="general_guidance",
+            data_status=data_status,
+            air_quality_context=air_quality_context,
+            fallback_reason="gemini_request_failed"
+        )
+    except (ValidationError, ValueError, json.JSONDecodeError):
+        return build_coach_response(
+            status="general_guidance",
+            data_status=data_status,
+            air_quality_context=air_quality_context,
+            fallback_reason="invalid_gemini_output"
+        )
+
+    return FamilyRoutineCoachResponse(
+        status="personalized",
+        data_status=data_status,
+        air_quality_context=air_quality_context,
+        recommendations=recommendations,
+        data_limitations=DATA_LIMITATIONS
+    )
