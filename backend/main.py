@@ -43,6 +43,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "https://breathe-better-ai-frontend.vercel.app",
+        "https://fictional-space-capybara-4qq4gg5j7x9c7pgx-5173.app.github.dev",
     ],
     allow_origin_regex=(
         r"https://breathe-better-ai-frontend-[a-z0-9]+-"
