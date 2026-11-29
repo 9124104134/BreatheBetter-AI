@@ -1,12 +1,17 @@
 import json
 import os
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import HTTPException
 from google.genai import errors, types
+from pydantic import ValidationError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from main import (
     AICompanionRequest,
@@ -18,6 +23,7 @@ from main import (
     classify_gemini_failure,
     log_gemini_failure,
     request_gemini_content,
+    sanitize_gemini_error_message,
 )
 
 
@@ -150,13 +156,107 @@ class FamilyRoutineCoachTests(unittest.IsolatedAsyncioTestCase):
             "network_error",
         )
 
+    def test_gemini_schema_omits_api_unsupported_field_but_remains_strict(self):
+        def assert_no_additional_properties(value):
+            if isinstance(value, dict):
+                self.assertNotIn("additionalProperties", value)
+                self.assertNotIn("additional_properties", value)
+                for nested_value in value.values():
+                    assert_no_additional_properties(nested_value)
+            elif isinstance(value, list):
+                for nested_value in value:
+                    assert_no_additional_properties(nested_value)
+
+        for schema in (GeminiRecommendations, GeminiCompanionAnswer):
+            with self.subTest(schema=schema.__name__):
+                assert_no_additional_properties(schema.model_json_schema())
+
+        invalid_output = json.loads(make_companion_output())
+        invalid_output["unexpected"] = "not allowed"
+        with self.assertRaises(ValidationError):
+            GeminiCompanionAnswer.model_validate(invalid_output)
+
+    def test_gemini_diagnostic_is_allowlisted_and_omits_echoed_user_data(self):
+        provider_message = (
+            'Invalid JSON payload received. Unknown name '
+            '"additional_properties" at "generation_config.response_schema": '
+            "Cannot find field."
+        )
+        error = errors.APIError(400, {"message": provider_message})
+        with self.assertLogs("main", level="WARNING") as captured:
+            log_gemini_failure(
+                error,
+                errors.APIError,
+                "test-api-key",
+                "private prompt content",
+                "privatequestion",
+            )
+        output = "\n".join(captured.output)
+        self.assertIn(
+            "provider_message=Unknown request field additional_properties "
+            "at generation_config.response_schema.",
+            output,
+        )
+        self.assertNotIn(provider_message, output)
+        self.assertNotIn("test-api-key", output)
+        self.assertNotIn("private prompt content", output)
+        self.assertNotIn("privatequestion", output)
+        self.assertLessEqual(len(sanitize_gemini_error_message(provider_message)), 300)
+
+        echoed_error = errors.APIError(
+            400,
+            {"message": f"{provider_message} privatequestion"},
+        )
+        with self.assertLogs("main", level="WARNING") as captured:
+            log_gemini_failure(
+                echoed_error,
+                errors.APIError,
+                "test-api-key",
+                "private prompt content",
+                "privatequestion",
+            )
+        output = "\n".join(captured.output)
+        self.assertIn("category=invalid_request http_status=400", output)
+        self.assertNotIn("provider_message=", output)
+        self.assertNotIn("privatequestion", output)
+
+        unsafe_messages = (
+            provider_message.replace("additional_properties", "personal_data"),
+            provider_message.replace(
+                "generation_config.response_schema",
+                "generation_config.other_field",
+            ),
+            provider_message.replace("additional_properties", "minLength"),
+            f"{provider_message} test-api-key",
+            f"{provider_message} Authorization: Bearer test-token",
+            f"{provider_message} private prompt content",
+            f"{provider_message} privatequestion",
+        )
+        for index, unsafe_message in enumerate(unsafe_messages):
+            with self.subTest(unsafe_message_index=index):
+                unsafe_error = errors.APIError(400, {"message": unsafe_message})
+                with self.assertLogs("main", level="WARNING") as captured:
+                    log_gemini_failure(
+                        unsafe_error,
+                        errors.APIError,
+                        "test-api-key",
+                        "private prompt content",
+                        "privatequestion",
+                    )
+                output = "\n".join(captured.output)
+                self.assertNotIn("provider_message=", output)
+                self.assertNotIn("personal_data", output)
+                self.assertNotIn("test-token", output)
+                self.assertNotIn("test-api-key", output)
+                self.assertNotIn("private prompt content", output)
+                self.assertNotIn("privatequestion", output)
+
     def test_installed_sdk_accepts_structured_recommendation_schema(self):
         for schema in (GeminiRecommendations, GeminiCompanionAnswer):
             with self.subTest(schema=schema.__name__):
                 config = types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=schema,
-                    temperature=0.2,
                 )
                 self.assertIs(config.response_schema, schema)
 
@@ -491,6 +591,40 @@ class FamilyRoutineCoachTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Treat the user's question", prompt)
         self.assertIn("Is it a good time to exercise outdoors?", prompt)
         self.assertIn('"age_groups":["child"]', prompt)
+
+    async def test_companion_all_modes_accept_validated_structured_output(self):
+        mode_requests = [
+            {"mode": "ask"},
+            {"mode": "pollutant", "pollutant": "pm2_5"},
+            {"mode": "scenario", "scenario": "now_vs_later"},
+            {"mode": "briefing"},
+        ]
+
+        for mode_request in mode_requests:
+            with self.subTest(mode=mode_request["mode"]):
+                output = json.loads(make_companion_output())
+                if mode_request["mode"] == "briefing":
+                    output["practical_actions"].append(
+                        "Choose one practical household action for today."
+                    )
+                current_patch, forecast_patch = self.mock_data_endpoints()
+                with (
+                    current_patch,
+                    forecast_patch,
+                    patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+                    patch(
+                        "main.request_gemini_content",
+                        new_callable=AsyncMock,
+                        return_value=json.dumps(output),
+                    ),
+                ):
+                    response = await self.post_companion(**mode_request)
+
+                self.assertEqual(response.status_code, 200)
+                result = response.json()
+                self.assertEqual(result["status"], "personalized")
+                self.assertEqual(result["mode"], mode_request["mode"])
+                self.assertIsNone(result["fallback_reason"])
 
     async def test_companion_missing_key_returns_general_guidance_without_gemini(self):
         current_patch, forecast_patch = self.mock_data_endpoints()

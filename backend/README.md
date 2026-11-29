@@ -78,9 +78,11 @@ key is absent, Gemini fails, output validation fails, or the AQI/forecast data
 is unavailable, the endpoint returns clearly labelled general guidance with a
 fallback reason. The response distinguishes CAMS model-based estimates from
 official monitoring-station measurements and includes the data limitations.
-Gemini failures are reported in backend logs using a sanitized category,
-HTTP status when available, and exception class only; prompts, API keys, and
-provider error messages are not logged.
+Gemini failures are logged with a sanitized category and HTTP status. For
+allowlisted schema errors, a normalized diagnostic summary of at most 300
+characters may be logged. Raw provider messages and response bodies, prompts,
+questions, API keys, and request headers are never logged; unrecognized or
+echoed content is omitted.
 
 ### AI Companion
 

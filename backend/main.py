@@ -74,6 +74,25 @@ class StrictModel(BaseModel):
         extra = "forbid"
 
 
+def _remove_gemini_unsupported_schema_fields(value):
+    if isinstance(value, dict):
+        value.pop("additionalProperties", None)
+        value.pop("additional_properties", None)
+        for nested_value in value.values():
+            _remove_gemini_unsupported_schema_fields(nested_value)
+    elif isinstance(value, list):
+        for nested_value in value:
+            _remove_gemini_unsupported_schema_fields(nested_value)
+
+
+class GeminiOutputModel(StrictModel):
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        schema = super().model_json_schema(*args, **kwargs)
+        _remove_gemini_unsupported_schema_fields(schema)
+        return schema
+
+
 class FamilyLifestyleContext(StrictModel):
     age_groups: list[Literal["child", "adult", "senior"]] = Field(
         default_factory=list
@@ -121,7 +140,7 @@ class FamilyRoutineCoachRequest(StrictModel):
     )
 
 
-class GeneratedRecommendation(StrictModel):
+class GeneratedRecommendation(GeminiOutputModel):
     category: Literal[
         "outdoor_activity_timing",
         "indoor_air_improvement",
@@ -136,7 +155,7 @@ class GeneratedRecommendation(StrictModel):
     )
 
 
-class GeminiRecommendations(StrictModel):
+class GeminiRecommendations(GeminiOutputModel):
     recommendations: list[GeneratedRecommendation] = Field(
         min_items=4, max_items=4
     )
@@ -206,7 +225,7 @@ class AICompanionRequest(StrictModel):
         return values
 
 
-class GeminiCompanionAnswer(StrictModel):
+class GeminiCompanionAnswer(GeminiOutputModel):
     answer: str = Field(min_length=8, max_length=500)
     explanation: str = Field(min_length=8, max_length=400)
     practical_actions: list[str] = Field(min_items=1, max_items=4)
@@ -312,7 +331,91 @@ def classify_gemini_failure(exc, api_error_type=None):
     return "client_error"
 
 
-def log_gemini_failure(exc, api_error_type=None):
+def sanitize_gemini_error_message(
+    message,
+    api_key=None,
+    prompt=None,
+    user_question=None,
+):
+    if not isinstance(message, str):
+        return None
+
+    if api_key and api_key in message:
+        return None
+    if (
+        isinstance(prompt, str)
+        and prompt
+        and prompt.casefold() in message.casefold()
+    ):
+        return None
+    if user_question and any(
+        re.search(
+            rf"(?<!\w){re.escape(word)}(?!\w)",
+            message,
+            re.IGNORECASE,
+        )
+        for word in re.findall(r"\w+", user_question)
+    ):
+        return None
+    if re.search(
+        r"(?i)\b(?:bearer\s+\S+|(?:authorization|proxy-authorization|"
+        r"x-goog-api-key|api[_-]?key)\s*[:=])|\bAIza[0-9A-Za-z_-]{20,}\b",
+        message,
+    ):
+        return None
+
+    allowed_schema_fields = {"additional_properties", "additionalproperties"}
+    allowed_schema_path = "generation_config.response_schema"
+    unknown_field = re.search(
+        r"""Unknown name\s+["'](?P<field>[A-Za-z_][A-Za-z0-9_]*)["']"""
+        r"""\s+at\s+["'](?P<path>[A-Za-z_][A-Za-z0-9_.\[\]]*)["']"""
+        r"""\s*:\s*Cannot find field\.?""",
+        message,
+        re.IGNORECASE,
+    )
+    if unknown_field and (
+        unknown_field.group("field").casefold() not in allowed_schema_fields
+        or unknown_field.group("path").casefold() != allowed_schema_path
+    ):
+        return None
+    if unknown_field:
+        safe_message = (
+            f"Unknown request field {unknown_field.group('field')} at "
+            f"{unknown_field.group('path')}."
+        )
+    else:
+        invalid_value = re.search(
+            r"""Invalid value at\s+["']"""
+            r"""(?P<path>[A-Za-z_][A-Za-z0-9_.\[\]]*)["']""",
+            message,
+            re.IGNORECASE,
+        )
+        if invalid_value:
+            if invalid_value.group("path").casefold() != allowed_schema_path:
+                return None
+            safe_message = (
+                f"Invalid request value at {invalid_value.group('path')}."
+            )
+        elif re.fullmatch(
+            r"(?:Invalid argument|Invalid request|"
+            r"Request contains an invalid argument)\.?",
+            message.strip(),
+            re.IGNORECASE,
+        ):
+            safe_message = "Invalid argument."
+        else:
+            return None
+
+    return safe_message[:300]
+
+
+def log_gemini_failure(
+    exc,
+    api_error_type=None,
+    api_key=None,
+    prompt=None,
+    user_question=None,
+):
     category = classify_gemini_failure(exc, api_error_type)
     status_code = None
     if api_error_type is not None and isinstance(exc, api_error_type):
@@ -320,12 +423,27 @@ def log_gemini_failure(exc, api_error_type=None):
         if isinstance(candidate, int):
             status_code = candidate
 
-    logger.warning(
-        "Gemini request failed category=%s http_status=%s exception_type=%s",
-        category,
-        status_code,
-        type(exc).__name__,
+    provider_message = sanitize_gemini_error_message(
+        getattr(exc, "message", None),
+        api_key,
+        prompt,
+        user_question,
     )
+    if provider_message is None:
+        logger.warning(
+            "Gemini request failed category=%s http_status=%s",
+            category,
+            status_code,
+        )
+    else:
+        logger.warning(
+            "Gemini request failed category=%s http_status=%s "
+            "exception_type=%s provider_message=%s",
+            category,
+            status_code,
+            type(exc).__name__,
+            provider_message,
+        )
     return category
 
 
@@ -1056,7 +1174,7 @@ def prepare_gemini_context(family_context, air_quality_context):
     }
 
 
-async def request_gemini_content(prompt, response_schema):
+async def request_gemini_content(prompt, response_schema, user_question=None):
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise GeminiRequestError("Gemini is not configured.")
@@ -1082,14 +1200,20 @@ async def request_gemini_content(prompt, response_schema):
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=response_schema
-                )
+                    response_schema=response_schema,
+                ),
             ),
-            timeout=GEMINI_REQUEST_TIMEOUT_SECONDS
+            timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
         )
         return response.text
     except Exception as exc:
-        log_gemini_failure(exc, errors.APIError)
+        log_gemini_failure(
+            exc,
+            errors.APIError,
+            api_key,
+            prompt,
+            user_question,
+        )
         raise GeminiRequestError("Gemini request failed.") from None
     finally:
         if client is not None:
@@ -1632,7 +1756,11 @@ async def ai_companion(request: AICompanionRequest):
 
     prompt = build_companion_prompt(request, air_quality_context)
     try:
-        text = await request_gemini_content(prompt, GeminiCompanionAnswer)
+        text = await request_gemini_content(
+            prompt,
+            GeminiCompanionAnswer,
+            user_question=request.question,
+        )
         answer = parse_gemini_companion_answer(text)
         if request.mode == "briefing" and len(answer.practical_actions) != 3:
             raise ValueError(
