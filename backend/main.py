@@ -1082,8 +1082,7 @@ async def request_gemini_content(prompt, response_schema):
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=response_schema,
-                    temperature=0.2
+                    response_schema=response_schema
                 )
             ),
             timeout=GEMINI_REQUEST_TIMEOUT_SECONDS
