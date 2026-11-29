@@ -1,151 +1,113 @@
 # BreatheBetter AI – System Architecture
 
-## 1. Introduction
+## Overview
 
-BreatheBetter AI is an urban air-quality assistant designed to help families understand air pollution and make informed daily decisions.
+BreatheBetter AI combines a React and TypeScript dashboard, a FastAPI service,
+Open-Meteo CAMS model data, and optional server-side Gemini explanations.
+Chennai is the current fixed default location. The frontend displays that
+location rather than silently querying different coordinates.
 
-The system combines a React-based frontend, a FastAPI backend, and external air-quality data from the Open-Meteo Air Quality API.
-
-## 2. Architecture Overview
-
-The application follows a frontend–backend architecture.
+## Architecture
 
 ```text
-+---------------------------+
-|           User            |
-+-------------+-------------+
-              |
-              v
-+---------------------------+
-|     React Frontend        |
-|                           |
-|  Dashboard                |
-|  Pollutant Cards          |
-|  Forecast Chart           |
-|  Family Profiles          |
-|  Indoor Air               |
-|  Route Planner Preview    |
-|  AI Assistant Preview     |
-+-------------+-------------+
-              |
-              | HTTP Requests
-              v
-+---------------------------+
-|      FastAPI Backend      |
-|                           |
-|  API Endpoints            |
-|  AQI Calculation          |
-|  Pollutant Analysis       |
-|  Forecast Processing      |
-+-------------+-------------+
-              |
-              | API Request
-              v
-+---------------------------+
-| Open-Meteo Air Quality API|
-|       CAMS Model          |
-+---------------------------+
-              |
-              v
-+---------------------------+
-| Pollutant Concentrations  |
-| and Forecast Data         |
-+---------------------------+
-              |
-              v
-+---------------------------+
-| AQI Estimates and         |
-| Forecast Responses        |
-+---------------------------+
-              |
-              v
-+---------------------------+
-|     React Dashboard       |
-+---------------------------+
+User
+  |
+  v
+React + TypeScript frontend
+  |-- Current AQI and pollutants
+  |-- 24-hour forecast and planner
+  |-- Family profiles (browser localStorage only)
+  |-- Route-planning preview (no route engine)
+  |-- AI Companion and Family Routine Coach
+  |-- Clean-Air Challenge (browser localStorage only)
+  |
+  | HTTP requests (Chennai default coordinates)
+  v
+FastAPI backend
+  |-- AQI calculations and forecast processing
+  |-- Validated AI request and response schemas
+  |-- Deterministic guidance when AI/data is unavailable
+  |
+  +-----------------------> Open-Meteo Air Quality API (CAMS)
+  |                           |
+  |<--------------------------+
+  |
+  +-- Explicit user AI request --> Google GenAI SDK --> Gemini
+                                   (server-side only)
 ```
 
-## 3. Technology Architecture
+## Responsibilities and data flow
 
-### Frontend
-- React: Builds the user interface.
-- TypeScript: Provides type-safe application development.
-- Vite: Frontend development and build tool.
-- CSS: Handles application styling.
-- Recharts: Displays air-quality forecast charts.
-- Lucide React: Provides interface icons.
+1. The frontend requests current air quality and the next day of estimates from
+   the FastAPI backend.
+2. FastAPI retrieves pollutant data from Open-Meteo and calculates pollutant
+   sub-indices and an overall AQI estimate using the project's CPCB-style
+   breakpoint implementation.
+3. The frontend displays those backend/provider values. Gemini never supplies
+   AQI values, pollutant readings, timestamps, or forecast entries.
+4. Only when a user explicitly submits an AI task does the backend fetch current
+   and forecast context and make a Gemini request. Dashboard refreshes do not
+   invoke Gemini.
+5. Backend schemas validate AI input and structured output. Numeric readings
+   in generated prose are rejected. If Gemini, the provider, or validation is
+   unavailable, the response is clearly marked general guidance.
+6. Local family profiles and challenge progress stay in the user's browser.
+   The family-context schema accepts only broad age/activity/time/travel
+   categories; profile names and descriptions are not sent. An explicitly
+   submitted Ask question is sent to Gemini, and the UI warns users not to
+   include names, precise addresses, diagnoses, or other sensitive details.
 
-### Backend
-- Python: Backend programming language.
-- FastAPI: Provides REST API endpoints.
-- AQI Calculation: Calculates pollutant sub-indices and overall AQI estimates using CPCB-style breakpoints.
-
-### External Data Source
-- Open-Meteo Air Quality API.
-- CAMS atmospheric composition model.
-
-## 4. Data Flow
-
-1. The user opens the BreatheBetter AI dashboard.
-2. The frontend sends HTTP requests to the FastAPI backend.
-3. The backend retrieves atmospheric pollutant data from Open-Meteo.
-4. The backend processes pollutant concentrations.
-5. AQI estimates are calculated using pollutant-specific breakpoints and averaging periods.
-6. The backend returns structured JSON responses.
-7. The frontend displays the AQI, pollutant information, and 24-hour forecast.
-
-## 5. Backend API Structure
+## Backend API
 
 | Endpoint | Purpose |
 |---|---|
-| `/` | Backend service information |
-| `/health` | Health check |
-| `/api/air-quality` | Current air-quality estimate |
-| `/api/air-quality/forecast` | 24-hour forecast |
+| `GET /` | Service information |
+| `GET /health` | Health check |
+| `GET /api/air-quality` | Current estimate, pollutant readings, and sub-indices |
+| `GET /api/air-quality/forecast` | Next 24 forecast estimates |
+| `POST /api/family-routine-coach` | Four structured family recommendations |
+| `POST /api/ai-companion` | Ask, scenario comparison, pollutant explanation, or daily brief |
 
-Interactive API documentation is available through FastAPI Swagger UI at `/docs`.
+Interactive API documentation is available at `/docs` when the service is
+running.
 
-## 6. AQI Calculation
+## Stack
 
-The backend processes six pollutants:
+- Frontend: React, TypeScript, Vite, CSS, Recharts, Lucide React.
+- Backend: Python, FastAPI, Pydantic, `google-genai`.
+- Air-quality data: Open-Meteo Air Quality API using CAMS model data.
+- AI: Gemini through the backend only; API credentials remain in the backend
+  environment.
+- Deployment: Vercel frontend and Render backend.
 
-- PM2.5
-- PM10
-- Carbon Monoxide (CO)
-- Nitrogen Dioxide (NO2)
-- Sulphur Dioxide (SO2)
-- Ozone (O3)
+The forecast chart and AI workspace are separate frontend chunks. They load
+when their sections approach the viewport; their anchor targets remain
+available with accessible loading placeholders while chunks load.
 
-Each pollutant is evaluated using its corresponding breakpoint and averaging period.
+## Data sources and limitations
 
-The overall AQI estimate is derived from valid pollutant sub-indices, subject to the backend's minimum data-coverage requirements.
+Air-quality concentrations and forecasts are Open-Meteo CAMS model-based
+estimates, not direct CPCB monitoring-station measurements or official CPCB
+forecasts. Forecasts are uncertain and may differ from local conditions. Follow
+official local advisories.
 
-## 7. Deployment Architecture
+The route planner is a planning preview; it does not calculate roads, route
+distances, travel times, or route-specific exposure. The daily routine cards
+are sample ideas alongside provider forecast context. The app provides
+informational guidance and does not provide medical advice.
 
-| Component | Platform |
-|---|---|
-| Frontend | Vercel |
-| Backend | Render |
-| Air-quality data | Open-Meteo API |
+## Local checks
 
-The frontend communicates with the deployed backend through HTTP API requests.
+From the repository root:
 
-## 8. Planned Integrations
+```bash
+python -m py_compile backend/main.py backend/tests/test_recommendations.py
+PYTHONPATH=backend python -m unittest discover -s backend/tests -v
+npm --prefix frontend run build
+git diff --check
+```
 
-The following capabilities are planned for future development:
-
-- Gemini-powered AI assistant for personalized air-quality guidance.
-- Dynamic route planning with pollution comparisons.
-- MongoDB Atlas integration for persistent family profiles.
-- Enhanced personalized daily planning.
-- Historical air-quality trends.
-
-## 9. Data Limitations
-
-The air-quality values are model-based estimates obtained from the Open-Meteo CAMS data source. They are not direct CPCB monitoring-station measurements.
-
-Forecast values represent model forecasts and should not be interpreted as official CPCB forecasts.
-
-The application is intended to provide informational guidance and does not replace official air-quality alerts or medical advice.
+For backend setup and API schemas, see [backend/README.md](../backend/README.md).
 
 ---
 

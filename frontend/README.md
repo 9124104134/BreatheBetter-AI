@@ -1,147 +1,71 @@
 # BreatheBetter AI – Frontend
 
-## 1. Overview
+The React and TypeScript dashboard presents backend-provided air-quality data
+and lets people request family-oriented AI explanations.
 
-The BreatheBetter AI frontend is developed using React, TypeScript, and Vite. It provides an interactive dashboard that helps users understand air-quality conditions and explore practical ways to reduce exposure to air pollution.
+## Features
 
-The frontend communicates with the FastAPI backend to retrieve current air-quality estimates and 24-hour forecasts.
+- Current AQI estimate, pollutant cards, and 24-hour forecast chart.
+- Forecast-aware daily planner and non-route-specific travel planning preview.
+- Family profiles saved in browser local storage.
+- Responsive AI Companion for questions, scenario comparisons, pollutant
+  explanations, daily briefs, and family routine recommendations.
+- Daily Clean-Air Challenge with device-local progress.
+- Chennai fixed-default location label, loading/error handling, and
+  provider/model disclosure.
 
-## 2. Technology Stack
+The frontend never calls Gemini directly and contains no Gemini credentials.
+It sends only optional category-based family context with AI requests. Local
+family profile names and routine descriptions remain in browser storage. When
+a user explicitly submits a question, that text is sent to Gemini; the UI
+warns users not to include names, precise addresses, diagnoses, or other
+sensitive details.
 
-- **React** – Component-based user interface development.
-- **TypeScript** – Type-safe application development.
-- **Vite** – Frontend development and build tool.
-- **CSS** – Styling and responsive layouts.
-- **Recharts** – Data visualization and forecast charts.
-- **Lucide React** – Interface icons.
-- **Fetch API** – Communication with backend endpoints.
+## Backend API
 
-## 3. Application Features
-
-### Dashboard
-Displays the current estimated AQI, air-quality category, and pollutant information.
-
-### Pollutant Analysis
-Displays six pollutant indicators:
-- PM2.5
-- PM10
-- Carbon Monoxide (CO)
-- Nitrogen Dioxide (NO2)
-- Sulphur Dioxide (SO2)
-- Ozone (O3)
-
-### 24-Hour Forecast
-Displays model-based air-quality forecast information through an interactive chart.
-
-### Family Profiles
-Provides an interface for adding and managing family member profiles.
-
-### Indoor Air Optimization
-Presents practical techniques for improving indoor air quality.
-
-### Route Planner
-Currently a frontend preview. Dynamic route calculation and live pollution comparisons require backend integration.
-
-### AI Assistant
-Currently a frontend preview. Gemini-powered conversational assistance requires backend integration.
-
-### Daily Planner
-Provides a family-oriented planning interface. Further customization is planned.
-
-### Notifications
-Provides application notification functionality.
-
-### Settings
-Displays application information and available preferences.
-
-## 4. Backend Integration
-
-The frontend connects to the deployed FastAPI backend.
-
-**Backend Base URL:**
-
-`https://breathebetter-ai.onrender.com`
-
-### API Endpoints
+The app uses the deployed FastAPI backend at
+`https://breathebetter-ai.onrender.com`.
 
 | Endpoint | Purpose |
 |---|---|
-| `/api/air-quality` | Retrieves current air-quality estimates |
-| `/api/air-quality/forecast` | Retrieves 24-hour forecast data |
+| `GET /api/air-quality` | Current estimate, pollutant concentrations, and sub-indices |
+| `GET /api/air-quality/forecast` | Next 24 forecast estimates |
+| `POST /api/family-routine-coach` | Structured family routine guidance |
+| `POST /api/ai-companion` | Ask, what-if, pollutant, and briefing requests |
 
-The frontend processes the JSON responses and updates the dashboard components.
+The AI endpoints fetch air-quality context on the backend. Gemini-generated
+text is displayed separately from AQI, pollutant, and forecast data. A response
+is labelled personalized only when Gemini returns valid structured output;
+otherwise deterministic general guidance is labelled clearly.
 
-## 5. Local Setup
-
-### Prerequisites
-- Node.js
-- npm
-
-### Clone the Repository
-
-```bash
-git clone https://github.com/YOUR_GITHUB_USERNAME/BreatheBetter-AI.git
-cd BreatheBetter-AI/frontend
-```
-
-### Install Dependencies
+## Local setup and verification
 
 ```bash
 npm install
-```
-
-### Start Development Server
-
-```bash
 npm run dev
-```
-
-Vite will provide a local development URL, typically:
-
-`http://localhost:5173`
-
-### Production Build
-
-```bash
 npm run build
 ```
 
-## 6. Deployment
+The build command runs TypeScript project checks and creates a Vite production
+build. The backend must include the `/api/ai-companion` endpoint before using
+the new AI tools against production. A local frontend can connect to the
+configured production backend. The backend base URL and endpoint paths are
+centralized in `src/api.ts`; change them there for local backend development.
+The forecast chart and AI workspace are loaded in separate chunks as their
+sections approach the viewport.
 
-The frontend is deployed using Vercel.
+## Data and interface limitations
 
-**Frontend URL:**
+Chennai is the fixed default; there is no dynamic location selector. Air
+quality is based on Open-Meteo CAMS model estimates, not direct CPCB station
+measurements or official CPCB forecasts. Route Planner is a planning preview:
+no routing service, distances, durations, or route-specific exposure
+comparisons are provided.
 
-https://breathe-better-ai-frontend.vercel.app/
-
-## 7. Project Structure
-
-```text
-frontend/
-│
-├── src/
-│   ├── App.tsx
-│   ├── main.tsx
-│   └── index.css
-│
-├── index.html
-├── package.json
-├── tsconfig.json
-├── vite.config.ts
-└── README.md
-```
-
-## 8. Future Enhancements
-
-- Gemini-powered AI assistant.
-- Dynamic low-pollution route comparisons.
-- More personalized daily planning.
-- Historical air-quality visualizations.
-- Persistent family profiles through database integration.
-- Additional personalized recommendations.
+Family profiles and challenge progress are stored only in local storage on
+this device. Clearing browser storage removes them.
 
 ---
 
 **Project:** BreatheBetter AI  
-**Challenge:** Google Developers Prompt War – Challenge 06  
-**Theme:** Urban Air Quality Assistant
+**Challenge:** Google Developers Prompt War – Challenge 06

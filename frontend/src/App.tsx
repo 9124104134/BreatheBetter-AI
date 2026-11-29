@@ -1,5 +1,14 @@
 
-import { useState, useEffect, type FormEvent } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useState,
+  useEffect,
+  useRef,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   Activity,
   Wind,
@@ -21,31 +30,76 @@ import {
   Sparkles,
   Menu,
   X,
-  Send,
   Plus,
   Heart,
   Navigation,
   CheckCircle2,
-  RefreshCw
+  RefreshCw,
+  Trophy,
+  Leaf,
 } from "lucide-react";
+import { API_ENDPOINTS } from "./api";
 
-import {
-  AreaChart,
-  Area,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer
-} from "recharts";
+const LazyTrendChart = lazy(() => import("./ForecastChart"));
+const LazyAIAssistant = lazy(() => import("./AIWorkspace"));
+
+class LazySectionErrorBoundary extends Component<
+  {
+    anchorId: string;
+    className: string;
+    label: string;
+    children: ReactNode;
+  },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+
+    return (
+      <section
+        id={this.props.anchorId}
+        className={this.props.className}
+        role="alert"
+      >
+        <p>{this.props.label} could not be loaded.</p>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => window.location.reload()}
+        >
+          Retry loading
+        </button>
+      </section>
+    );
+  }
+}
 
 // -------------------- API CONFIGURATION --------------------
 
-const AIR_QUALITY_API_URL =
-  "https://breathebetter-ai.onrender.com/api/air-quality?latitude=13.0827&longitude=80.2707";
+const CHENNAI_COORDINATES = {
+  latitude: 13.0827,
+  longitude: 80.2707
+};
 
+const CHENNAI_COORDINATE_QUERY = new URLSearchParams({
+  latitude: String(CHENNAI_COORDINATES.latitude),
+  longitude: String(CHENNAI_COORDINATES.longitude)
+}).toString();
+
+const AIR_QUALITY_API_URL =
+  `${API_ENDPOINTS.airQuality}?${CHENNAI_COORDINATE_QUERY}`;
 const AIR_QUALITY_FORECAST_API_URL =
-  "https://breathebetter-ai.onrender.com/api/air-quality/forecast?latitude=13.0827&longitude=80.2707";
+  `${API_ENDPOINTS.forecast}?${CHENNAI_COORDINATE_QUERY}`;
+
+const FAMILY_PROFILE_STORAGE_KEY = "breathebetter-family-profiles-v1";
+const CLEAN_AIR_CHALLENGE_STORAGE_KEY =
+  "breathebetter-clean-air-challenges-v1";
 
 // -------------------- API TYPES --------------------
 
@@ -143,9 +197,14 @@ type AirQualityForecastResponse = {
 
 type FamilyMember = {
   id: number;
-  name: string;
-  group: string;
+  group: "Adult" | "Child" | "Senior";
   activity: string;
+};
+
+type FamilyProfileLoadResult = {
+  members: FamilyMember[];
+  storageAvailable: boolean;
+  warning: string;
 };
 
 type NotificationItem = {
@@ -154,6 +213,12 @@ type NotificationItem = {
   message: string;
   time: string;
   unread: boolean;
+};
+
+type CleanAirChallengeState = {
+  completed_by_date: Record<string, string[]>;
+  storage_available: boolean;
+  warning: string;
 };
 
 // -------------------- NAVIGATION --------------------
@@ -165,7 +230,8 @@ const navigation = [
   { name: "Daily Planner", icon: CalendarDays, href: "#planner-details" },
   { name: "Indoor Air", icon: Home, href: "#indoor-details" },
   { name: "Route Planner", icon: Map, href: "#routes" },
-  { name: "AI Assistant", icon: MessageCircle, href: "#assistant" }
+  { name: "AI Companion", icon: MessageCircle, href: "#assistant" },
+  { name: "Clean-Air Challenge", icon: Trophy, href: "#clean-air-challenge" }
 ];
 
 // -------------------- POLLUTANT CONFIGURATION --------------------
@@ -204,6 +270,297 @@ function formatForecastTime(timestamp: string) {
     hour12: true,
     timeZone: "Asia/Kolkata"
   });
+}
+
+function lowestForecastEstimate(
+  forecast: ForecastItem[]
+): ForecastItem | null {
+  return forecast.reduce<ForecastItem | null>((lowest, item) => {
+    const aqi = item.aqi_estimate.aqi;
+    if (aqi === null) return lowest;
+    return lowest === null || aqi < (lowest.aqi_estimate.aqi ?? Infinity)
+      ? item
+      : lowest;
+  }, null);
+}
+
+function useNearViewport(anchorId: string) {
+  const [isNearViewport, setIsNearViewport] = useState(false);
+  const targetRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const target = targetRef.current;
+    if (!target) return;
+
+    if (
+      typeof IntersectionObserver === "undefined" ||
+      window.location.hash === `#${anchorId}`
+    ) {
+      setIsNearViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "320px" }
+    );
+    observer.observe(target);
+
+    return () => observer.disconnect();
+  }, [anchorId]);
+
+  return { isNearViewport, targetRef };
+}
+
+function DeferredTrendChart({
+  forecast,
+  loading,
+  error,
+  onRetry
+}: {
+  forecast: ForecastItem[];
+  loading: boolean;
+  error: string;
+  onRetry: () => void;
+}) {
+  const { isNearViewport, targetRef } = useNearViewport("trends");
+
+  if (isNearViewport) {
+    return (
+      <LazySectionErrorBoundary
+        anchorId="trends"
+        className="panel trend-panel"
+        label="Forecast chart"
+      >
+        <Suspense
+          fallback={
+            <section
+              className="panel trend-panel"
+              id="trends"
+              aria-busy="true"
+            >
+              <p className="chart-area" role="status">
+                Loading forecast chart…
+              </p>
+            </section>
+          }
+        >
+          <LazyTrendChart
+            forecast={forecast}
+            formatForecastTime={formatForecastTime}
+            loading={loading}
+            error={error}
+            onRetry={onRetry}
+          />
+        </Suspense>
+      </LazySectionErrorBoundary>
+    );
+  }
+
+  return (
+    <section
+      className="panel trend-panel"
+      id="trends"
+      ref={targetRef}
+      aria-busy="true"
+    >
+      <div className="section-heading">
+        <div>
+          <h3>24-Hour Air Quality Forecast</h3>
+          <p>Expected AQI changes throughout the next 24 hours</p>
+        </div>
+        <span className="chart-period">Next 24 Hours</span>
+      </div>
+      <div className="chart-area" role="status" aria-live="polite">
+        <p>The forecast chart loads when this section comes into view.</p>
+      </div>
+      <p className="chart-note">
+        Forecast source: Open-Meteo Air Quality API (CAMS). Model-based
+        estimates, not official CPCB station forecasts. Each point represents
+        a forecast averaging window.
+      </p>
+    </section>
+  );
+}
+
+function DeferredAIAssistant() {
+  const { isNearViewport, targetRef } = useNearViewport("assistant");
+
+  if (isNearViewport) {
+    return (
+      <LazySectionErrorBoundary
+        anchorId="assistant"
+        className="section-block panel ai-studio"
+        label="AI Companion"
+      >
+        <Suspense
+          fallback={
+            <section
+              className="section-block panel ai-studio"
+              id="assistant"
+              aria-busy="true"
+            >
+              <p role="status" aria-live="polite">
+                Loading AI Companion…
+              </p>
+            </section>
+          }
+        >
+          <LazyAIAssistant coordinates={CHENNAI_COORDINATES} />
+        </Suspense>
+      </LazySectionErrorBoundary>
+    );
+  }
+
+  return (
+    <section
+      className="section-block panel ai-studio"
+      id="assistant"
+      ref={targetRef}
+      aria-busy="true"
+    >
+      <div className="section-heading">
+        <h3>Ask BreatheBetter</h3>
+        <span className="ai-tag">AI COMPANION</span>
+      </div>
+      <p role="status" aria-live="polite">
+        AI tools load when this section comes into view.
+      </p>
+    </section>
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function isFamilyMember(value: unknown): value is FamilyMember {
+  return (
+    isRecord(value) &&
+    typeof value.id === "number" &&
+    Number.isSafeInteger(value.id) &&
+    value.id > 0 &&
+    (value.group === "Adult" ||
+      value.group === "Child" ||
+      value.group === "Senior") &&
+    typeof value.activity === "string" &&
+    value.activity.length <= 120
+  );
+}
+
+function isFamilyMemberList(value: unknown): value is FamilyMember[] {
+  return (
+    Array.isArray(value) &&
+    value.every(isFamilyMember) &&
+    new Set(value.map((member) => member.id)).size === value.length
+  );
+}
+
+function loadFamilyProfiles(): FamilyProfileLoadResult {
+  try {
+    const savedProfiles = window.localStorage.getItem(
+      FAMILY_PROFILE_STORAGE_KEY
+    );
+    if (savedProfiles === null) {
+      return {
+        members: [],
+        storageAvailable: true,
+        warning: ""
+      };
+    }
+
+    const parsedProfiles: unknown = JSON.parse(savedProfiles);
+    if (isFamilyMemberList(parsedProfiles)) {
+      return {
+        members: parsedProfiles.map(({ id, group, activity }) => ({
+          id,
+          group,
+          activity
+        })),
+        storageAvailable: true,
+        warning: ""
+      };
+    }
+
+    return {
+      members: [],
+      storageAvailable: true,
+      warning: "Saved profiles were invalid and were cleared."
+    };
+  } catch {
+    return {
+      members: [],
+      storageAvailable: false,
+      warning:
+        "Local browser storage is unavailable. Profile edits will last only until you leave this page."
+    };
+  }
+}
+
+function getLocalDateKey(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function isValidChallengeHistory(value: unknown): value is Record<string, string[]> {
+  return (
+    isRecord(value) &&
+    Object.entries(value).every(
+      ([date, completed]) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+        Array.isArray(completed) &&
+        completed.every((id) =>
+          ["vehicle-trip", "shared-travel", "suitable-walk", "indoor-source"]
+            .includes(id)
+        )
+    )
+  );
+}
+
+function loadCleanAirChallengeState(): CleanAirChallengeState {
+  try {
+    const saved = window.localStorage.getItem(
+      CLEAN_AIR_CHALLENGE_STORAGE_KEY
+    );
+    if (saved === null) {
+      return {
+        completed_by_date: {},
+        storage_available: true,
+        warning: ""
+      };
+    }
+
+    const parsed: unknown = JSON.parse(saved);
+    if (isValidChallengeHistory(parsed)) {
+      return {
+        completed_by_date: parsed,
+        storage_available: true,
+        warning: ""
+      };
+    }
+    return {
+      completed_by_date: {},
+      storage_available: true,
+      warning: "Saved challenge progress was invalid and has been reset."
+    };
+  } catch {
+    return {
+      completed_by_date: {},
+      storage_available: false,
+      warning: "Progress cannot be saved in this browser."
+    };
+  }
 }
 
 // -------------------- SIDEBAR --------------------
@@ -327,36 +684,47 @@ function Sidebar() {
 
 // -------------------- HEADER + NOTIFICATIONS --------------------
 
-function Header() {
-  const [location, setLocation] = useState("Chennai, India");
+function Header({
+  airQuality
+}: {
+  airQuality: AirQualityResponse | null;
+}) {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notifications, setNotifications] =
+    useState<NotificationItem[]>([]);
+  const seenAQIUpdates = useRef(new Set<string>());
 
-  const [notifications, setNotifications] = useState<NotificationItem[]>([
-    {
-      id: 1,
-      title: "Air quality reminder",
-      message:
-        "Check the latest AQI before planning outdoor activities.",
-      time: "Just now",
-      unread: true
-    },
-    {
-      id: 2,
-      title: "Indoor air tip",
-      message:
-        "Remember to use kitchen exhaust ventilation while cooking.",
-      time: "Earlier",
-      unread: true
-    },
-    {
-      id: 3,
-      title: "Daily planner",
-      message:
-        "Review your family's daily air-quality routine.",
-      time: "Today",
-      unread: false
+  useEffect(() => {
+    const estimate = airQuality?.aqi_estimate;
+    const category = estimate?.category?.toLowerCase();
+    if (
+      !airQuality ||
+      !estimate ||
+      !category ||
+      !["poor", "very poor", "severe"].includes(category)
+    ) {
+      return;
     }
-  ]);
+
+    const observedDate = airQuality.timestamp.slice(0, 10) || "current";
+    const updateKey = `${observedDate}:${category}`;
+    if (seenAQIUpdates.current.has(updateKey)) return;
+
+    seenAQIUpdates.current.add(updateKey);
+    setNotifications((current) => [
+      {
+        id: Date.now(),
+        title: "Elevated model-based AQI estimate",
+        message:
+          `The current estimate is categorized as ${estimate.category} ` +
+          `(AQI ${estimate.aqi ?? estimate.aqi_display}). Review official ` +
+          "local advisories; this is not a monitoring-station measurement.",
+        time: new Date().toLocaleTimeString(),
+        unread: true
+      },
+      ...current
+    ]);
+  }, [airQuality]);
 
   const unreadCount = notifications.filter(
     (notification) => notification.unread
@@ -394,14 +762,16 @@ function Header() {
       </div>
 
       <div className="header-actions">
-        <label className="location-box">
-          <MapPin size={17} />
-          <input
-            aria-label="Location"
-            value={location}
-            onChange={(e) => setLocation(e.target.value)}
-          />
-        </label>
+        <div
+          className="location-box"
+          role="group"
+          title="Current and forecast AQI requests use the Chennai default coordinates."
+          aria-label="AQI data location: Chennai, India, fixed default"
+        >
+          <MapPin size={17} aria-hidden="true" />
+          <span>Chennai, India</span>
+          <small>default</small>
+        </div>
 
         <div className="notification-wrapper">
           <button
@@ -432,6 +802,7 @@ function Header() {
                       ? `${unreadCount} unread notifications`
                       : "You're all caught up"}
                   </p>
+                  <small>In-app updates only; browser push is not enabled.</small>
                 </div>
 
                 <button
@@ -537,9 +908,13 @@ function AQICard({
   return (
     <section className="aqi-card" id="overview">
       <div className="aqi-card-content">
-        <div className="live-label">
+        <div className="live-label" aria-live="polite">
           <span className="live-dot" />
-          {loading ? "FETCHING AIR QUALITY" : "LIVE MODEL DATA"}
+          {loading
+            ? "FETCHING AIR QUALITY"
+            : error
+              ? "DATA UNAVAILABLE"
+              : "LIVE MODEL DATA"}
         </div>
 
         <button
@@ -588,7 +963,11 @@ function AQICard({
                   }. Use this estimate to inform your outdoor activity planning.`}
         </p>
 
-        {error && <p className="form-message">{error}</p>}
+        {error && (
+          <p className="form-message" role="alert">
+            {error}
+          </p>
+        )}
 
         <div className="aqi-footer">
           <span>
@@ -703,154 +1082,6 @@ function PollutantSection({
 
 // -------------------- 24-HOUR FORECAST --------------------
 
-function TrendChart({
-  forecast,
-  loading,
-  error
-}: {
-  forecast: ForecastItem[];
-  loading: boolean;
-  error: string;
-}) {
-  const chartData = forecast
-    .filter((item) => item.aqi_estimate.aqi !== null)
-    .map((item) => ({
-      time: formatForecastTime(item.timestamp),
-      aqi: item.aqi_estimate.aqi as number,
-      category: item.aqi_estimate.category ?? "Unavailable",
-      dominant: item.aqi_estimate.dominant_pollutant ?? "Unavailable"
-    }));
-
-  const validValues = chartData.map((item) => item.aqi);
-
-  const minimumAQI =
-    validValues.length > 0
-      ? Math.max(0, Math.floor(Math.min(...validValues) - 10))
-      : 0;
-
-  const maximumAQI =
-    validValues.length > 0
-      ? Math.ceil(Math.max(...validValues) + 10)
-      : 100;
-
-  return (
-    <section className="panel trend-panel" id="trends">
-      <div className="section-heading">
-        <div>
-          <h3>24-Hour Air Quality Forecast</h3>
-          <p>Expected AQI changes throughout the next 24 hours</p>
-        </div>
-
-        <span className="chart-period">Next 24 Hours</span>
-      </div>
-
-      {loading ? (
-        <div className="chart-area">
-          <p>Loading air-quality forecast...</p>
-        </div>
-      ) : error ? (
-        <div className="chart-area">
-          <p>{error}</p>
-        </div>
-      ) : chartData.length === 0 ? (
-        <div className="chart-area">
-          <p>No valid forecast data is currently available.</p>
-        </div>
-      ) : (
-        <>
-          <div className="chart-area">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={chartData}>
-                <defs>
-                  <linearGradient
-                    id="aqiGradient"
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="1"
-                  >
-                    <stop
-                      offset="0%"
-                      stopColor="#269B79"
-                      stopOpacity={0.25}
-                    />
-                    <stop
-                      offset="95%"
-                      stopColor="#269B79"
-                      stopOpacity={0.01}
-                    />
-                  </linearGradient>
-                </defs>
-
-                <CartesianGrid
-                  strokeDasharray="4 4"
-                  vertical={false}
-                  stroke="#E9EFEB"
-                />
-
-                <XAxis
-                  dataKey="time"
-                  axisLine={false}
-                  tickLine={false}
-                  interval="preserveStartEnd"
-                  tick={{ fill: "#89958E", fontSize: 11 }}
-                />
-
-                <YAxis
-                  domain={[minimumAQI, maximumAQI]}
-                  axisLine={false}
-                  tickLine={false}
-                  tick={{ fill: "#89958E", fontSize: 11 }}
-                />
-
-                <Tooltip
-                  formatter={(value) => [
-                    `${value} AQI`,
-                    "Forecast AQI"
-                  ]}
-                  labelFormatter={(label) => `Time: ${label}`}
-                />
-
-                <Area
-                  type="monotone"
-                  dataKey="aqi"
-                  stroke="#269B79"
-                  strokeWidth={3}
-                  fill="url(#aqiGradient)"
-                  activeDot={{ r: 6 }}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-
-          <div className="forecast-summary">
-            <div>
-              <strong>{chartData[0].aqi}</strong>
-              <span>First forecast AQI</span>
-            </div>
-
-            <div>
-              <strong>{Math.min(...validValues)}</strong>
-              <span>Lowest forecast AQI</span>
-            </div>
-
-            <div>
-              <strong>{Math.max(...validValues)}</strong>
-              <span>Highest forecast AQI</span>
-            </div>
-          </div>
-        </>
-      )}
-
-      <p className="chart-note">
-        Forecast source: Open-Meteo Air Quality API (CAMS).
-        Model-based estimates, not official CPCB station forecasts.
-        Each point represents a forecast averaging window.
-      </p>
-    </section>
-  );
-}
-
 // -------------------- RECOMMENDATIONS --------------------
 
 function Recommendations() {
@@ -859,12 +1090,12 @@ function Recommendations() {
       <div className="section-heading">
         <div>
           <h3>
-            <Sparkles size={19} /> AI Daily Insights
+            <Sparkles size={19} /> Daily Air-Quality Ideas
           </h3>
-          <p>Example guidance for your family</p>
+          <p>Static examples; request personalized guidance in the AI Companion</p>
         </div>
 
-        <span className="ai-tag">AI CONCEPT</span>
+        <span className="ai-tag">SAMPLE IDEAS</span>
       </div>
 
       <a href="#planner-details" className="recommendation-item">
@@ -911,7 +1142,23 @@ function Recommendations() {
 
 // -------------------- DAILY PLANNER --------------------
 
-function DailyPlanner() {
+function DailyPlanner({
+  forecast,
+  loading,
+  error,
+  currentAirQuality,
+  currentLoading,
+  onRetryForecast
+}: {
+  forecast: ForecastItem[];
+  loading: boolean;
+  error: string;
+  currentAirQuality: AirQualityResponse | null;
+  currentLoading: boolean;
+  onRetryForecast: () => void;
+}) {
+  const lowestForecast = lowestForecastEstimate(forecast);
+
   return (
     <section className="section-block panel" id="planner-details">
       <div className="section-heading">
@@ -919,10 +1166,10 @@ function DailyPlanner() {
           <h3>
             <CalendarDays size={19} /> Daily Activity Planner
           </h3>
-          <p>Example routine ideas for days with elevated pollution</p>
+          <p>Sample routine ideas, alongside available forecast context</p>
         </div>
 
-        <span className="ai-tag">SAMPLE PLAN</span>
+        <span className="ai-tag">SAMPLE ROUTINE</span>
       </div>
 
       <div className="routine-grid">
@@ -937,7 +1184,7 @@ function DailyPlanner() {
           <Cloud size={22} />
           <span>Afternoon</span>
           <strong>Choose indoor options</strong>
-          <p>Consider indoor exercise if outdoor air is unhealthy.</p>
+          <p>Consider an indoor alternative when conditions are less suitable for outdoor plans.</p>
         </div>
 
         <div className="routine-card">
@@ -947,6 +1194,70 @@ function DailyPlanner() {
           <p>Check air quality again before planning tomorrow.</p>
         </div>
       </div>
+
+      <div className="planner-forecast-reference" aria-live="polite">
+        <strong>Available air-quality context</strong>
+        {currentLoading ? (
+          <p>Loading current air-quality estimate…</p>
+        ) : currentAirQuality ? (
+          <p>
+            Current Chennai estimate: AQI{" "}
+            {currentAirQuality.aqi_estimate.aqi ??
+              currentAirQuality.aqi_estimate.aqi_display}
+            {currentAirQuality.aqi_estimate.category
+              ? ` · ${currentAirQuality.aqi_estimate.category}`
+              : ""}
+            .
+          </p>
+        ) : (
+          <p>Current AQI is unavailable; no value is inferred.</p>
+        )}
+        {loading ? (
+          <p>Loading available forecast estimates…</p>
+        ) : error ? (
+          <div className="planner-error" role="alert">
+            <p>
+              The forecast is unavailable. The routine ideas above are static
+              examples.
+            </p>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={onRetryForecast}
+              disabled={loading}
+            >
+              <RefreshCw size={15} aria-hidden="true" /> Retry forecast
+            </button>
+          </div>
+        ) : lowestForecast ? (
+          <>
+            <p>
+              Lowest AQI estimate in the returned forecast:{" "}
+              <strong>
+                {lowestForecast.aqi_estimate.aqi ??
+                  lowestForecast.aqi_estimate.aqi_display}
+              </strong>{" "}
+              at {formatForecastTime(lowestForecast.timestamp)}
+              {lowestForecast.aqi_estimate.category
+                ? ` · ${lowestForecast.aqi_estimate.category}`
+                : ""}
+              .
+            </p>
+            <p>
+              This is a CAMS model estimate, not a guarantee of conditions or
+              exposure. Check current data and official local advisories.
+            </p>
+          </>
+        ) : (
+          <p>No valid AQI estimates were returned in the forecast.</p>
+        )}
+      </div>
+
+      <a href="#assistant" className="planner-ai-link">
+        <Sparkles size={17} aria-hidden="true" />
+        Open the AI Companion for planning help
+        <ArrowUpRight size={16} aria-hidden="true" />
+      </a>
     </section>
   );
 }
@@ -996,51 +1307,96 @@ function QuickTips() {
 // -------------------- FAMILY PROFILES --------------------
 
 function FamilyProfiles() {
-  const [members, setMembers] = useState<FamilyMember[]>([
-    {
-      id: 1,
-      name: "Me",
-      group: "Adult",
-      activity: "Work and daily activities"
-    },
-    {
-      id: 2,
-      name: "Family Member 1",
-      group: "Child",
-      activity: "School and outdoor play"
-    },
-    {
-      id: 3,
-      name: "Family Member 2",
-      group: "Senior",
-      activity: "Light daily activities"
-    }
-  ]);
-
-  const [newName, setNewName] = useState("");
-  const [newGroup, setNewGroup] = useState("Adult");
+  const [profileState, setProfileState] = useState(loadFamilyProfiles);
+  const { members } = profileState;
+  const [editingMemberId, setEditingMemberId] = useState<number | null>(null);
+  const [newGroup, setNewGroup] =
+    useState<FamilyMember["group"]>("Adult");
+  const [newActivity, setNewActivity] = useState("");
   const [message, setMessage] = useState("");
 
-  function addMember(e: FormEvent<HTMLFormElement>) {
+  useEffect(() => {
+    if (!profileState.storageAvailable) return;
+
+    try {
+      window.localStorage.setItem(
+        FAMILY_PROFILE_STORAGE_KEY,
+        JSON.stringify(profileState.members)
+      );
+      if (profileState.warning) {
+        setProfileState((current) =>
+          current.warning ? { ...current, warning: "" } : current
+        );
+      }
+    } catch {
+      setProfileState((current) => ({
+        ...current,
+        storageAvailable: false,
+        warning:
+          "Local browser storage is unavailable. Profile edits will last only until you leave this page."
+      }));
+    }
+  }, [profileState]);
+
+  function updateMembers(update: (current: FamilyMember[]) => FamilyMember[]) {
+    setProfileState((current) => ({
+      ...current,
+      members: update(current.members)
+    }));
+  }
+
+  function resetForm() {
+    setEditingMemberId(null);
+    setNewGroup("Adult");
+    setNewActivity("");
+  }
+
+  function editMember(member: FamilyMember) {
+    setEditingMemberId(member.id);
+    setNewGroup(member.group);
+    setNewActivity(member.activity);
+    setMessage(`Editing ${member.group.toLowerCase()} profile.`);
+  }
+
+  function deleteMember(member: FamilyMember) {
+    updateMembers((current) =>
+      current.filter((item) => item.id !== member.id)
+    );
+    if (editingMemberId === member.id) resetForm();
+    setMessage(`${member.group} profile removed from this browser.`);
+  }
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
-    if (!newName.trim()) {
-      setMessage("Please enter a family member name.");
+    if (newActivity.trim().length > 120) {
+      setMessage("Keep the routine under 120 characters.");
       return;
     }
 
-    setMembers((current) => [
-      ...current,
-      {
-        id: Date.now(),
-        name: newName.trim(),
-        group: newGroup,
-        activity: "Daily activities"
-      }
-    ]);
+    const activity = newActivity.trim() || "Daily activities";
 
-    setNewName("");
-    setMessage("Family member added successfully.");
+    if (editingMemberId === null) {
+      updateMembers((current) => [
+        ...current,
+        {
+          id: Date.now(),
+          group: newGroup,
+          activity
+        }
+      ]);
+      setMessage("Profile added.");
+    } else {
+      updateMembers((current) =>
+        current.map((member) =>
+          member.id === editingMemberId
+            ? { ...member, group: newGroup, activity }
+            : member
+        )
+      );
+      setMessage("Profile updated.");
+    }
+    resetForm();
   }
 
   return (
@@ -1050,55 +1406,119 @@ function FamilyProfiles() {
           <h3>
             <Users size={19} /> Family Profiles
           </h3>
-          <p>Manage example family profiles for personalized planning</p>
+          <p>Optional household profiles for local planning</p>
         </div>
 
-        <span className="ai-tag">LOCAL DEMO</span>
+        <span className="ai-tag">SAVED ON THIS DEVICE</span>
       </div>
 
-      <div className="family-grid">
-        {members.map((member) => (
-          <div className="family-card" key={member.id}>
-            <div className="family-avatar">
-              <Heart size={20} />
-            </div>
-            <div>
-              <strong>{member.name}</strong>
-              <span>{member.group}</span>
-              <p>{member.activity}</p>
-            </div>
-          </div>
-        ))}
-      </div>
+      {members.length > 0 ? (
+        <div className="family-grid">
+          {members.map((member, index) => (
+            <article className="family-card" key={member.id}>
+              <div className="family-avatar">
+                <Heart size={20} aria-hidden="true" />
+              </div>
+              <div className="family-card-content">
+                <strong>{member.group} profile</strong>
+                <span>Age group: {member.group}</span>
+                <p>{member.activity}</p>
+              </div>
+              <div className="family-card-actions">
+                <button
+                  type="button"
+                  onClick={() => editMember(member)}
+                  aria-label={`Edit family profile ${index + 1}`}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteMember(member)}
+                  aria-label={`Delete family profile ${index + 1}`}
+                >
+                  Delete
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+      ) : (
+        <p className="family-empty" role="status">
+          No family profiles yet. Add one below, or continue without profiles.
+        </p>
+      )}
 
-      <form className="add-member-form" onSubmit={addMember}>
-        <input
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder="Enter family member name"
-          aria-label="Family member name"
-        />
+      <form className="add-member-form" onSubmit={handleSubmit}>
+        <label className="family-field">
+          Age group
+          <select
+            value={newGroup}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value === "Adult" || value === "Child" || value === "Senior") {
+                setNewGroup(value);
+              }
+            }}
+            aria-label="Select age group"
+          >
+            <option value="Adult">Adult</option>
+            <option value="Child">Child</option>
+            <option value="Senior">Senior</option>
+          </select>
+        </label>
 
-        <select
-          value={newGroup}
-          onChange={(e) => setNewGroup(e.target.value)}
-          aria-label="Select age group"
-        >
-          <option value="Adult">Adult</option>
-          <option value="Child">Child</option>
-          <option value="Senior">Senior</option>
-        </select>
+        <label className="family-field">
+          Typical routine (optional)
+          <input
+            value={newActivity}
+            onChange={(e) => setNewActivity(e.target.value)}
+            placeholder="e.g. school, work, outdoor activities"
+            aria-label="Typical routine, optional"
+            maxLength={120}
+          />
+        </label>
 
-        <button className="primary-button" type="submit">
-          <Plus size={17} /> Add member
-        </button>
+        <div className="family-form-actions">
+          <button className="primary-button" type="submit">
+            {editingMemberId === null ? (
+              <>
+                <Plus size={17} aria-hidden="true" /> Add profile
+              </>
+            ) : (
+              "Save profile"
+            )}
+          </button>
+          {editingMemberId !== null && (
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => {
+                resetForm();
+                setMessage("Edit cancelled.");
+              }}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
       </form>
 
-      {message && <p className="form-message">{message}</p>}
+      {message && (
+        <p className="form-message" role="status" aria-live="polite">
+          {message}
+        </p>
+      )}
+      {profileState.warning && (
+        <p className="family-storage-warning" role="status">
+          {profileState.warning}
+        </p>
+      )}
 
       <p className="chart-note">
-        Demo profiles are held in temporary page state and are not saved to a
-        database. Avoid entering sensitive personal or medical information.
+        Profiles are stored only in this browser's local storage on this
+        device. Names and these free-text routines are not sent to the backend;
+        use broad routine details and avoid sensitive or medical information.
       </p>
     </section>
   );
@@ -1118,19 +1538,19 @@ function IndoorAir() {
       icon: Wind,
       title: "Improve filtration",
       description:
-        "Consider a correctly sized HEPA air purifier and maintain its filters."
+        "If you use an air cleaner, match it to the room and follow its filter-maintenance guidance; filtration does not address every pollutant."
     },
     {
       icon: Droplets,
       title: "Control dust",
       description:
-        "Use damp dusting and regular cleaning to reduce settled dust."
+        "Damp-dust surfaces and clean regularly to reduce resuspended household dust."
     },
     {
       icon: Cloud,
       title: "Ventilate thoughtfully",
       description:
-        "Ventilate when outdoor air quality is better, rather than assuming windows should always be open."
+        "Check current outdoor AQI before opening windows; ventilate when outdoor conditions are better and practical."
     }
   ];
 
@@ -1168,10 +1588,32 @@ function IndoorAir() {
 
 // -------------------- ROUTE PLANNER --------------------
 
-function RoutePlanner() {
+function RoutePlanner({
+  airQuality,
+  forecast,
+  forecastLoading,
+  forecastError
+}: {
+  airQuality: AirQualityResponse | null;
+  forecast: ForecastItem[];
+  forecastLoading: boolean;
+  forecastError: string;
+}) {
   const [start, setStart] = useState("Chennai");
   const [destination, setDestination] = useState("");
   const [message, setMessage] = useState("");
+  const lowestForecast = lowestForecastEstimate(forecast);
+  const currentEstimate = airQuality?.aqi_estimate;
+  const elevatedCategories = ["poor", "very poor", "severe"];
+  const includesElevatedEstimate = [
+    currentEstimate?.category,
+    ...forecast.map((item) => item.aqi_estimate.category)
+  ].some(
+    (category) =>
+      category !== null &&
+      category !== undefined &&
+      elevatedCategories.includes(category.toLowerCase())
+  );
 
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -1184,7 +1626,7 @@ function RoutePlanner() {
     }
 
     setMessage(
-      `Your journey request from ${start.trim()} to ${destination.trim()} has been recorded in this preview. Live route and pollution comparisons will be available after backend integration.`
+      `Planning preview for ${start.trim()} to ${destination.trim()}: no route, distance, travel time, or route-specific pollution comparison is available.`
     );
   }
 
@@ -1195,10 +1637,10 @@ function RoutePlanner() {
           <h3>
             <Map size={19} /> Low-Exposure Route Planner
           </h3>
-          <p>Plan journeys with air quality in mind</p>
+          <p>Use general Chennai AQI context when considering flexible plans</p>
         </div>
 
-        <span className="ai-tag">PREVIEW</span>
+        <span className="ai-tag">PLANNING PREVIEW</span>
       </div>
 
       <div className="route-intro">
@@ -1207,134 +1649,253 @@ function RoutePlanner() {
         </div>
         <div>
           <strong>Plan a more informed journey</strong>
-          <p>Enter your locations to prepare a route request.</p>
+          <p>Use broad area names; no routing service is connected.</p>
         </div>
+      </div>
+
+      <div className="route-data-reference" aria-live="polite">
+        <strong>Chennai air-quality context (not route-specific)</strong>
+        {currentEstimate ? (
+          <p>
+            Current estimate: AQI{" "}
+            {currentEstimate.aqi ?? currentEstimate.aqi_display}
+            {currentEstimate.category
+              ? ` · ${currentEstimate.category}`
+              : ""}
+            {airQuality?.source ? ` · ${airQuality.source}` : ""}
+          </p>
+        ) : (
+          <p>Current AQI data is not available; no value is inferred.</p>
+        )}
+        {forecastLoading ? (
+          <p>Loading forecast estimates…</p>
+        ) : forecastError ? (
+          <p>Forecast data is unavailable.</p>
+        ) : lowestForecast ? (
+          <p>
+            Lowest returned forecast estimate: AQI{" "}
+            {lowestForecast.aqi_estimate.aqi ??
+              lowestForecast.aqi_estimate.aqi_display}{" "}
+            at {formatForecastTime(lowestForecast.timestamp)}
+            {lowestForecast.aqi_estimate.category
+              ? ` · ${lowestForecast.aqi_estimate.category}`
+              : ""}
+            .
+          </p>
+        ) : (
+          <p>No valid forecast estimates are available.</p>
+        )}
+        <p>
+          {includesElevatedEstimate
+            ? "Some returned estimates are categorized Poor, Very Poor, or Severe. For flexible plans, consider public/shared transport or an indoor alternative when practical; follow official local advisories."
+            : "When timing is flexible, compare the returned forecast windows and consider a lower-estimate period. Forecast values are uncertain and are not a route-specific exposure or safety assessment."}
+        </p>
       </div>
 
       <form onSubmit={handleSubmit} className="route-form">
         <label>
-          Starting point
+          Starting area
           <input
             value={start}
             onChange={(e) => setStart(e.target.value)}
-            placeholder="Enter starting point"
+            placeholder="Neighborhood or broad area"
+            maxLength={80}
           />
         </label>
 
         <label>
-          Destination
+          Destination area
           <input
             value={destination}
             onChange={(e) => setDestination(e.target.value)}
-            placeholder="Enter destination"
+            placeholder="Neighborhood or broad area"
+            maxLength={80}
           />
         </label>
 
         <button type="submit" className="primary-button">
-          <MapPin size={17} /> Check route
+          <MapPin size={17} /> Review planning context
         </button>
       </form>
 
       {message && (
-        <div className="route-message">
+        <div className="route-message" role="status" aria-live="polite">
           <CheckCircle2 size={19} />
           <p>{message}</p>
         </div>
       )}
 
       <p className="chart-note">
-        This is a frontend preview. It does not calculate actual routes or live
-        pollution levels. The shortest route is not necessarily the cleanest
-        route.
+        Starting and destination areas stay in this page and are not sent to
+        the AQI service. The AQI displayed is for Chennai's default coordinates,
+        not the entered areas.
       </p>
     </section>
   );
 }
 
-// -------------------- AI ASSISTANT --------------------
+// -------------------- DAILY CLEAN-AIR CHALLENGE --------------------
 
-function AIAssistant() {
-  const [question, setQuestion] = useState("");
+const CLEAN_AIR_CHALLENGES = [
+  {
+    id: "vehicle-trip",
+    title: "Skip an unnecessary vehicle trip",
+    description:
+      "Combine errands or choose a remote option when it suits your plans."
+  },
+  {
+    id: "shared-travel",
+    title: "Consider shared travel",
+    description:
+      "Try public transport or carpooling when it is practical for the trip."
+  },
+  {
+    id: "suitable-walk",
+    title: "Choose active travel when suitable",
+    description:
+      "Walk for a short journey only when local air quality and the route make it suitable."
+  },
+  {
+    id: "indoor-source",
+    title: "Reduce an indoor pollution source",
+    description:
+      "Use kitchen exhaust ventilation while cooking and avoid indoor smoking."
+  }
+];
 
-  const [messages, setMessages] = useState([
-    {
-      question: "",
-      answer:
-        "Hello! I'm your BreatheBetter assistant. Ask me about indoor air, outdoor activities, or ways to reduce pollution exposure."
+function getCompletedDayStreak(completedByDate: Record<string, string[]>) {
+  let streak = 0;
+  const date = new Date();
+  while (completedByDate[getLocalDateKey(date)]?.length) {
+    streak += 1;
+    date.setDate(date.getDate() - 1);
+  }
+  return streak;
+}
+
+function CleanAirChallenge() {
+  const [state, setState] = useState(loadCleanAirChallengeState);
+  const today = getLocalDateKey();
+  const completed = state.completed_by_date[today] ?? [];
+  const streak = getCompletedDayStreak(state.completed_by_date);
+
+  useEffect(() => {
+    if (!state.storage_available) return;
+    try {
+      window.localStorage.setItem(
+        CLEAN_AIR_CHALLENGE_STORAGE_KEY,
+        JSON.stringify(state.completed_by_date)
+      );
+    } catch {
+      setState((current) => ({
+        ...current,
+        storage_available: false,
+        warning: "Progress could not be saved in this browser."
+      }));
     }
-  ]);
+  }, [state.completed_by_date, state.storage_available]);
 
-  function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-
-    if (!question.trim()) return;
-
-    const submittedQuestion = question.trim();
-
-    setMessages((current) => [
-      ...current,
-      {
-        question: submittedQuestion,
-        answer:
-          "Thanks for your question! This is the assistant preview. Once Gemini and verified air-quality data are connected, I can provide more personalized recommendations. For now, check local AQI readings and follow official health guidance."
-      }
-    ]);
-
-    setQuestion("");
+  function toggleChallenge(id: string) {
+    setState((current) => {
+      const todaysChallenges = current.completed_by_date[today] ?? [];
+      const next = todaysChallenges.includes(id)
+        ? todaysChallenges.filter((completedId) => completedId !== id)
+        : [...todaysChallenges, id];
+      return {
+        ...current,
+        completed_by_date: {
+          ...current.completed_by_date,
+          [today]: next
+        }
+      };
+    });
   }
 
   return (
-    <section className="section-block panel" id="assistant">
+    <section className="section-block panel clean-air-challenge" id="clean-air-challenge">
       <div className="section-heading">
         <div>
           <h3>
-            <MessageCircle size={19} /> BreatheBetter AI Assistant
+            <Trophy size={19} /> Clean-Air Challenge
           </h3>
-          <p>Your personal air-quality guidance companion</p>
+          <p>Small, practical actions—with progress saved on this device</p>
         </div>
-
-        <span className="ai-tag">AI PREVIEW</span>
+        <span className="ai-tag">DAILY ACTIONS</span>
       </div>
 
-      <div className="chat-area">
-        {messages.map((message, index) => (
-          <div className="chat-pair" key={index}>
-            {message.question && (
-              <div className="user-message">
-                <strong>You</strong>
-                <p>{message.question}</p>
-              </div>
-            )}
-
-            <div className="assistant-message">
-              <div className="assistant-avatar">
-                <Sparkles size={18} />
-              </div>
-              <div>
-                <strong>BreatheBetter AI</strong>
-                <p>{message.answer}</p>
-              </div>
-            </div>
-          </div>
-        ))}
+      <div className="challenge-progress">
+        <div>
+          <strong>Today's progress</strong>
+          <span>
+            {completed.length} of {CLEAN_AIR_CHALLENGES.length} actions completed
+          </span>
+        </div>
+        <div
+          className="challenge-progress-track"
+          role="progressbar"
+          aria-label="Today's clean-air challenge progress"
+          aria-valuemin={0}
+          aria-valuemax={CLEAN_AIR_CHALLENGES.length}
+          aria-valuenow={completed.length}
+        >
+          <span
+            style={{
+              width: `${(completed.length / CLEAN_AIR_CHALLENGES.length) * 100}%`
+            }}
+          />
+        </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="assistant-form">
-        <input
-          value={question}
-          onChange={(e) => setQuestion(e.target.value)}
-          placeholder="Ask about air quality or healthy routines..."
-          aria-label="Ask the AI assistant"
-        />
+      <div className="challenge-grid">
+        {CLEAN_AIR_CHALLENGES.map((challenge) => {
+          const isComplete = completed.includes(challenge.id);
+          return (
+            <article
+              className={`challenge-card ${isComplete ? "is-complete" : ""}`}
+              key={challenge.id}
+            >
+              <div className="challenge-card-icon">
+                {isComplete ? (
+                  <CheckCircle2 size={20} aria-hidden="true" />
+                ) : (
+                  <Leaf size={20} aria-hidden="true" />
+                )}
+              </div>
+              <h4>{challenge.title}</h4>
+              <p>{challenge.description}</p>
+              <button
+                type="button"
+                className="secondary-button"
+                aria-pressed={isComplete}
+                onClick={() => toggleChallenge(challenge.id)}
+              >
+                {isComplete ? "Completed today" : "Mark complete"}
+              </button>
+            </article>
+          );
+        })}
+      </div>
 
-        <button type="submit" className="primary-button">
-          <Send size={17} /> Send
-        </button>
-      </form>
+      <div className="challenge-badges" aria-live="polite">
+        <span className={completed.length ? "earned" : ""}>
+          <Trophy size={15} aria-hidden="true" />
+          {completed.length ? "Today's first step" : "Complete an action to earn your first badge"}
+        </span>
+        <span className={streak >= 3 ? "earned" : ""}>
+          <Trophy size={15} aria-hidden="true" />
+          {streak >= 3 ? "Three-day practice streak" : `Current consecutive-day streak: ${streak}`}
+        </span>
+      </div>
 
+      {state.warning && (
+        <p className="challenge-storage-warning" role="status">
+          {state.warning}
+        </p>
+      )}
       <p className="chart-note">
-        Preview responses only. Gemini integration will be added through the
-        backend.
+        Challenges are suggestions, not measured pollution or carbon savings.
+        Walking is conditional on suitable local conditions and route safety.
+        Progress is stored locally in this browser.
       </p>
     </section>
   );
@@ -1382,6 +1943,7 @@ function App() {
     useState("");
 
   const [refreshKey, setRefreshKey] = useState(0);
+  const [forecastRefreshKey, setForecastRefreshKey] = useState(0);
 
   const [forecast, setForecast] =
     useState<ForecastItem[]>([]);
@@ -1405,6 +1967,7 @@ function App() {
     async function fetchAirQuality() {
       setAirQualityLoading(true);
       setAirQualityError("");
+      setAirQuality(null);
 
       try {
         const response = await fetch(AIR_QUALITY_API_URL, {
@@ -1439,9 +2002,11 @@ function App() {
           );
         } else {
           setAirQualityError(
-            error instanceof Error
-              ? `${error.message}. Please try refreshing the data.`
-              : "Unable to fetch air-quality data. Please try again."
+            error instanceof TypeError
+              ? "Could not reach the air-quality service. Check your connection and try again."
+              : error instanceof Error
+                ? error.message
+                : "Unable to fetch air-quality data. Please try again."
           );
         }
       } finally {
@@ -1475,6 +2040,7 @@ function App() {
     async function fetchForecast() {
       setForecastLoading(true);
       setForecastError("");
+      setForecast([]);
 
       try {
         const response = await fetch(
@@ -1512,9 +2078,11 @@ function App() {
           );
         } else {
           setForecastError(
-            error instanceof Error
-              ? error.message
-              : "Unable to fetch air-quality forecast."
+            error instanceof TypeError
+              ? "Could not reach the forecast service. Check your connection and try again."
+              : error instanceof Error
+                ? error.message
+                : "Unable to fetch the air-quality forecast."
           );
         }
       } finally {
@@ -1533,7 +2101,7 @@ function App() {
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, []);
+  }, [forecastRefreshKey]);
 
   // -------------------- DASHBOARD --------------------
 
@@ -1542,7 +2110,7 @@ function App() {
       <Sidebar />
 
       <main className="main-content">
-        <Header />
+        <Header airQuality={airQuality} />
 
         <div className="dashboard-container">
           <div className="welcome-section">
@@ -1582,16 +2150,30 @@ function App() {
           />
 
           <div className="insights-grid">
-            <TrendChart
+            <DeferredTrendChart
               forecast={forecast}
               loading={forecastLoading}
               error={forecastError}
+              onRetry={() =>
+                setForecastRefreshKey((current) => current + 1)
+              }
             />
 
             <Recommendations />
           </div>
 
-          <DailyPlanner />
+          <DailyPlanner
+            forecast={forecast}
+            loading={forecastLoading}
+            error={forecastError}
+            currentAirQuality={airQuality}
+            currentLoading={airQualityLoading}
+            onRetryForecast={() =>
+              setForecastRefreshKey((current) => current + 1)
+            }
+          />
+
+          <CleanAirChallenge />
 
           <FamilyProfiles />
 
@@ -1599,9 +2181,14 @@ function App() {
 
           <IndoorAir />
 
-          <RoutePlanner />
+          <RoutePlanner
+            airQuality={airQuality}
+            forecast={forecast}
+            forecastLoading={forecastLoading}
+            forecastError={forecastError}
+          />
 
-          <AIAssistant />
+          <DeferredAIAssistant />
 
           <SettingsSection />
 

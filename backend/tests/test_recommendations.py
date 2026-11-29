@@ -1,14 +1,23 @@
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import HTTPException
+from google.genai import errors, types
 
 from main import (
+    AICompanionRequest,
+    GEMINI_MODEL,
+    GeminiCompanionAnswer,
+    GeminiRecommendations,
     GeminiRequestError,
     app,
+    classify_gemini_failure,
+    log_gemini_failure,
+    request_gemini_content,
 )
 
 
@@ -84,7 +93,129 @@ def make_model_output():
     return json.dumps({"recommendations": recommendations})
 
 
+def make_companion_output():
+    return json.dumps(
+        {
+            "answer": "Compare the available estimates before choosing a flexible activity.",
+            "explanation": "The provider data shows estimated conditions over the day.",
+            "practical_actions": [
+                "Consider an indoor activity when outdoor conditions are unsuitable.",
+                "Follow official local advisories when planning family activities.",
+            ],
+            "forecast_note": "Forecast windows are uncertain model estimates.",
+            "limitations": "This is general planning guidance, not medical advice.",
+        }
+    )
+
+
 class FamilyRoutineCoachTests(unittest.IsolatedAsyncioTestCase):
+    def test_gemini_failure_categories_are_sanitized(self):
+        cases = {
+            400: "invalid_request",
+            401: "authentication",
+            403: "permission",
+            404: "model_unavailable",
+            429: "quota_or_rate_limit",
+            503: "provider_server_error",
+        }
+
+        for status_code, category in cases.items():
+            with self.subTest(status_code=status_code):
+                error = errors.APIError(
+                    status_code,
+                    {"message": "sensitive provider response"},
+                )
+                with self.assertLogs("main", level="WARNING") as captured:
+                    self.assertEqual(
+                        log_gemini_failure(error, errors.APIError),
+                        category,
+                    )
+
+                log_output = "\n".join(captured.output)
+                self.assertIn(f"category={category}", log_output)
+                self.assertIn(f"http_status={status_code}", log_output)
+                self.assertNotIn("sensitive provider response", log_output)
+
+    def test_gemini_timeout_and_transport_failures_are_classified(self):
+        self.assertEqual(
+            classify_gemini_failure(TimeoutError()),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_gemini_failure(ImportError()),
+            "sdk_unavailable",
+        )
+        self.assertEqual(
+            classify_gemini_failure(httpx.ConnectError("network unavailable")),
+            "network_error",
+        )
+
+    def test_installed_sdk_accepts_structured_recommendation_schema(self):
+        for schema in (GeminiRecommendations, GeminiCompanionAnswer):
+            with self.subTest(schema=schema.__name__):
+                config = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                    temperature=0.2,
+                )
+                self.assertIs(config.response_schema, schema)
+
+    async def test_sdk_request_uses_environment_key_model_schema_and_timeout(self):
+        created_clients = []
+
+        class FakeModels:
+            async def generate_content(self, **kwargs):
+                self.request = kwargs
+                return SimpleNamespace(text='{"answer":"ok"}')
+
+        class FakeAsyncClient:
+            def __init__(self):
+                self.models = FakeModels()
+                self.closed = False
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeClient:
+            def __init__(self, *, api_key, http_options):
+                self.api_key = api_key
+                self.http_options = http_options
+                self.aio = FakeAsyncClient()
+                created_clients.append(self)
+
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch("google.genai.Client", FakeClient),
+        ):
+            result = await request_gemini_content(
+                "safe test prompt",
+                GeminiCompanionAnswer,
+            )
+
+        self.assertEqual(result, '{"answer":"ok"}')
+        self.assertEqual(len(created_clients), 1)
+        client = created_clients[0]
+        self.assertEqual(client.api_key, "test-key")
+        self.assertEqual(client.http_options.timeout, 15000)
+        self.assertEqual(client.aio.models.request["model"], GEMINI_MODEL)
+        self.assertIs(
+            client.aio.models.request["config"].response_schema,
+            GeminiCompanionAnswer,
+        )
+        self.assertTrue(client.aio.closed)
+
+    def test_companion_rejects_missing_or_invalid_mode_inputs(self):
+        base = {
+            "latitude": 13.0827,
+            "longitude": 80.2707,
+        }
+        with self.assertRaises(ValueError):
+            AICompanionRequest(**base, mode="ask")
+        with self.assertRaises(ValueError):
+            AICompanionRequest(**base, mode="scenario")
+        with self.assertRaises(ValueError):
+            AICompanionRequest(**base, mode="pollutant")
+
     async def asyncSetUp(self):
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
@@ -314,6 +445,147 @@ class FamilyRoutineCoachTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bad_coordinates.status_code, 422)
         self.assertEqual(unexpected_personal_data.status_code, 422)
+
+    async def post_companion(self, **overrides):
+        request = {
+            "latitude": 13.0827,
+            "longitude": 80.2707,
+            "mode": "ask",
+            "question": "Is it a good time to exercise outdoors?",
+            "family_context": {
+                "age_groups": ["child"],
+                "regular_activities": ["walking"],
+            },
+        }
+        request.update(overrides)
+        return await self.client.post("/api/ai-companion", json=request)
+
+    async def test_companion_success_uses_provider_context_and_validated_gemini(self):
+        current_patch, forecast_patch = self.mock_data_endpoints()
+        with (
+            current_patch,
+            forecast_patch,
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch(
+                "main.request_gemini_content",
+                new_callable=AsyncMock,
+                return_value=make_companion_output(),
+            ) as gemini,
+        ):
+            response = await self.post_companion()
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["status"], "personalized")
+        self.assertEqual(result["mode"], "ask")
+        self.assertEqual(
+            result["air_quality_context"]["current"]["aqi_estimate"]["aqi"],
+            72,
+        )
+        self.assertEqual(len(result["air_quality_context"]["forecast"]), 24)
+        self.assertEqual(
+            result["air_quality_context"]["source"],
+            "Open-Meteo Air Quality API (CAMS)",
+        )
+        prompt = gemini.await_args.args[0]
+        self.assertIn("Treat the user's question", prompt)
+        self.assertIn("Is it a good time to exercise outdoors?", prompt)
+        self.assertIn('"age_groups":["child"]', prompt)
+
+    async def test_companion_missing_key_returns_general_guidance_without_gemini(self):
+        current_patch, forecast_patch = self.mock_data_endpoints()
+        with (
+            current_patch,
+            forecast_patch,
+            patch.dict(os.environ, {}, clear=True),
+            patch("main.request_gemini_content", new_callable=AsyncMock) as gemini,
+        ):
+            response = await self.post_companion()
+
+        result = response.json()
+        self.assertEqual(result["status"], "general_guidance")
+        self.assertEqual(result["fallback_reason"], "gemini_api_key_missing")
+        self.assertEqual(result["data_status"], "available")
+        gemini.assert_not_awaited()
+
+    async def test_companion_gemini_and_invalid_output_failures_are_honest(self):
+        current_patch, forecast_patch = self.mock_data_endpoints()
+        with (
+            current_patch,
+            forecast_patch,
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch(
+                "main.request_gemini_content",
+                new_callable=AsyncMock,
+                side_effect=GeminiRequestError("unavailable"),
+            ),
+        ):
+            response = await self.post_companion(mode="scenario", scenario="now_vs_later")
+
+        result = response.json()
+        self.assertEqual(result["status"], "general_guidance")
+        self.assertEqual(result["fallback_reason"], "gemini_request_failed")
+
+        current_patch, forecast_patch = self.mock_data_endpoints()
+        with (
+            current_patch,
+            forecast_patch,
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch(
+                "main.request_gemini_content",
+                new_callable=AsyncMock,
+                return_value=make_companion_output().replace(
+                    "available estimates", "AQI 72 estimates"
+                ),
+            ),
+        ):
+            response = await self.post_companion(mode="pollutant", pollutant="pm2_5")
+
+        result = response.json()
+        self.assertEqual(result["status"], "general_guidance")
+        self.assertEqual(result["fallback_reason"], "invalid_gemini_output")
+
+    async def test_daily_briefing_requires_all_three_action_sections(self):
+        incomplete_output = json.loads(make_companion_output())
+        incomplete_output["practical_actions"].append(
+            "Choose one practical household action for today."
+        )
+        current_patch, forecast_patch = self.mock_data_endpoints()
+        with (
+            current_patch,
+            forecast_patch,
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch(
+                "main.request_gemini_content",
+                new_callable=AsyncMock,
+                return_value=json.dumps(incomplete_output),
+            ) as gemini,
+        ):
+            response = await self.post_companion(mode="briefing")
+
+        result = response.json()
+        self.assertEqual(result["status"], "personalized")
+        self.assertEqual(len(result["practical_actions"]), 3)
+        self.assertIn("existing_daily_planner", gemini.await_args.args[0])
+
+    async def test_companion_rejects_invalid_mode_inputs_and_untrusted_fields(self):
+        invalid_question = await self.post_companion(question=" ")
+        missing_scenario = await self.post_companion(mode="scenario")
+        invalid_pollutant = await self.post_companion(
+            mode="pollutant",
+            pollutant="lead",
+        )
+        unexpected_context = await self.post_companion(
+            family_context={"age_groups": ["adult"], "diagnosis": "not allowed"}
+        )
+
+        for response in (
+            invalid_question,
+            missing_scenario,
+            invalid_pollutant,
+            unexpected_context,
+        ):
+            self.assertEqual(response.status_code, 422)
 
 
 if __name__ == "__main__":

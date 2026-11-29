@@ -4,5 +4,5 @@ uvicorn[standard]
 python-dotenv
 httpx
 pydantic
-google-genai
+google-genai==3.6.1
 pymongo

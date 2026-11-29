@@ -1,76 +1,63 @@
-# BreatheBetter AI – Testing Documentation
+# Testing
 
-## 1. Overview
+## Backend automated tests
 
-This document describes the functional testing performed on the BreatheBetter AI application.
+Run from the repository root:
 
-Testing focuses on verifying the backend API responses, air-quality data display, forecast visualization, and frontend functionality.
+```bash
+python -m py_compile backend/main.py backend/tests/test_recommendations.py
+PYTHONPATH=backend python -m unittest discover -s backend/tests -v
+```
 
-## 2. Backend API Testing
+The endpoint tests mock Open-Meteo and Gemini calls. They verify the family
+routine and AI Companion success/fallback contracts, provider-owned AQI
+context, structured response validation, sanitized Gemini error categories,
+missing API key, unsupported/invalid inputs, and invalid generated output.
+No API key or external network access is required.
 
-The FastAPI backend was tested using its deployed endpoints and interactive Swagger documentation.
+## Frontend build
 
-| Test | Expected Result | Status |
-|---|---|---|
-| Backend health check | Backend responds successfully | Passed |
-| Current AQI endpoint | Returns structured air-quality data | Passed |
-| Pollutant processing | Returns six pollutant sub-indices when data is available | Passed |
-| AQI category | Displays the calculated category | Passed |
-| Forecast endpoint | Returns 24 hourly forecast entries | Passed |
+```bash
+npm --prefix frontend install --no-package-lock
+npm --prefix frontend run build
+```
 
-## 3. Frontend Functional Testing
+The production build includes the TypeScript project check. The forecast
+visualization and AI workspace are separate chunks loaded as their sections
+approach the viewport, keeping those modules out of the initial dashboard
+bundle.
 
-The deployed dashboard was checked for the following functionality.
+## Live integration checks
 
-| Feature | Test Result |
-|---|---|
-| Dashboard loading | Passed |
-| AQI display | Passed |
-| Six pollutant cards | Passed |
-| 24-hour forecast chart | Passed |
-| Notifications | Passed |
-| Family Profiles | Passed |
-| Indoor Air optimization techniques | Passed |
-| Settings information | Passed |
-| Route Planner | Preview verified; backend integration pending |
-| AI Assistant | Preview verified; backend integration pending |
-| Daily Planner | Further customization pending |
+Live provider and Gemini connectivity require the backend deployment and its
+`GEMINI_API_KEY`. Keep the key in the backend environment; do not put it in
+commands, logs, screenshots, or frontend configuration.
 
-## 4. API Performance Observation
+The backend tests do not establish that a deployed API key, account quota, or
+model permissions are valid. Confirm a personalized response through an
+explicit test request after deploying the backend, and check Render's
+sanitized logs if the endpoint returns `general_guidance`.
 
-The following request timings were observed during browser Network testing.
+## Manual browser checks
 
-| API Request | Earlier Observation | Latest Observation |
-|---|---:|---:|
-| Current AQI | 1.36 seconds | 1.29 seconds |
-| 24-hour Forecast | 1.29 seconds | 1.26 seconds |
+1. Load the dashboard and check the AQI, pollutant, forecast, and Chennai
+   default-location displays.
+2. In AI Companion, try a suggested question, all scenario modes, each
+   pollutant explanation, and the daily brief. Confirm current readings and
+   forecast entries are visibly separate from generated explanations.
+3. Use Family Routine Coach with and without optional preferences. Confirm
+   personalized and deterministic fallback labels are distinct.
+4. Simulate offline/network failure; verify error, retry, and empty states.
+   Submit rapidly to check that duplicate AI requests are blocked.
+5. Add/edit/delete a family profile and complete a challenge; reload and
+   confirm only the browser-local data persists.
+6. Check a narrow mobile viewport, keyboard focus, tab controls, and screen
+   reader status messages.
 
-These are individual observed request timings, not formal load-testing or benchmark results.
+## Known gaps
 
-## 5. Data Validation
-
-The application was checked to verify:
-
-- Current pollutant information is displayed.
-- Pollutant sub-indices and categories are returned.
-- AQI estimates are displayed in the dashboard.
-- Forecast responses contain hourly entries.
-- Forecast information is visualized through the chart.
-
-## 6. Testing Limitations
-
-- Route Planner does not currently calculate actual routes or live pollution comparisons.
-- AI Assistant backend integration is pending.
-- Daily Planner customization is pending.
-- Formal automated unit, integration, and load-testing suites have not yet been documented.
-
-## 7. Conclusion
-
-The current deployed implementation successfully displays model-based air-quality estimates, six pollutant indicators, and a 24-hour forecast.
-
-The main dashboard features have undergone manual functional checks. Additional integrations and testing will be completed during subsequent development stages.
-
----
-
-**Project:** BreatheBetter AI  
-**Challenge:** Google Developers Prompt War – Challenge 06
+- Automated browser/end-to-end tests are not configured.
+- Live Gemini success cannot be asserted without valid deployed credentials
+  and a successful provider request.
+- Route-specific comparisons and travel measurements are unavailable because
+  no routing/exposure data provider is integrated.
